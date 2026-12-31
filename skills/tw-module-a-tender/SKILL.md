@@ -1,5 +1,5 @@
 ---
-name: gaw-module-a-tender
+name: tw-module-a-tender
 description: "A 招标拆解与澄清：接件识别、全面拆标、审阅纠正、范围确认、外部查证对照与补遗；先交摘要与覆盖清单，人工确认范围后才应答。"
 ---
 # 模块 A：招标拆解与澄清

@@ -1,5 +1,5 @@
 ---
-name: gaw-module-e-review
+name: tw-module-e-review
 description: "E 投标体检与独立复审：定向审查与排除、跨文件对账与业绩核验、清上下文复审与六态处置，禁止局部通过冒充整本合格。"
 ---
 # 模块 E：投标体检与独立复审

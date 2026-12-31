@@ -1,5 +1,5 @@
 ---
-name: gaw-module-b-vendors
+name: tw-module-b-vendors
 description: "B 厂商、选型与原厂备料：九维查漏、要求—来料—入稿三方对照、材料批次分层与换厂/函件边界。"
 ---
 # 模块 B：厂商、选型与原厂备料

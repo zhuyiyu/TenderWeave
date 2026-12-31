@@ -1,5 +1,5 @@
 ---
-name: gaw-module-d-drafting
+name: tw-module-d-drafting
 description: "D 投标文件分章撰写与证明材料：大纲分章、模板与事实分离、无框图片合册、技术指标红框举证与局部修订。"
 ---
 # 模块 D：投标文件分章撰写与证明材料

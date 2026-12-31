@@ -41,7 +41,7 @@ These packages are installed as normal Python distributions, not vendored or cop
 
 ## Optional S3 extra (`[s3]`)
 
-- `boto3` and `botocore` — Apache-2.0 (dynamically imported only when `GAW_BLOB_STORE=s3`).
+- `boto3` and `botocore` — Apache-2.0 (dynamically imported only when `TW_BLOB_STORE=s3`).
 
 ## Optional OIDC extra (`[oidc]`)
 

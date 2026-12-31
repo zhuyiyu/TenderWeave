@@ -1,5 +1,5 @@
 ---
-name: gaw-module-c-deviation
+name: tw-module-c-deviation
 description: "C 技术、商务偏离表与点对点应答：四项合并确认、红黑底稿与缺证纪律、最小改字逐条/表末汇答、补料回灌与手改锁。"
 ---
 # 模块 C：技术、商务偏离表与点对点应答
