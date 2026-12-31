@@ -1,0 +1,25 @@
+"""Compatibility imports for core.contracts.lot_documents."""
+
+from core.contracts.lot_documents import (
+    Strict as Strict,
+    MaterialReviewConfirmBody as MaterialReviewConfirmBody,
+    MaterialReviewConfirmResult as MaterialReviewConfirmResult,
+    MaterialPreview as MaterialPreview,
+    VendorBatchCreateBody as VendorBatchCreateBody,
+    VendorFileAddBody as VendorFileAddBody,
+    VendorReconcileBody as VendorReconcileBody,
+    ExternalReviewBody as ExternalReviewBody,
+    WholeBidQaBody as WholeBidQaBody,
+    FindingDispositionBody as FindingDispositionBody,
+    LotPolicyBody as LotPolicyBody,
+    ReviewFindingView as ReviewFindingView,
+    ReviewReportView as ReviewReportView,
+    MediaRenderBody as MediaRenderBody,
+    OcrUnitConfirmBody as OcrUnitConfirmBody,
+    DeviationXlsxBody as DeviationXlsxBody,
+    QuotationXlsxBody as QuotationXlsxBody,
+    MediaAttachmentCreateBody as MediaAttachmentCreateBody,
+    MediaAttachmentActionBody as MediaAttachmentActionBody,
+    MediaReorderBody as MediaReorderBody,
+    OcrExtractBody as OcrExtractBody,
+)

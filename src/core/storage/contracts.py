@@ -1,0 +1,43 @@
+"""Scoped storage contracts used by document, material and export services."""
+
+from collections.abc import Iterable
+from typing import Any, Protocol
+
+from core.models import Scope
+from core.storage.db import ProjectPaths
+
+
+class Cursor(Protocol):
+    @property
+    def rowcount(self) -> int: ...
+
+    def fetchone(self) -> Any: ...
+
+    def fetchall(self) -> list[Any]: ...
+
+
+class ScopedConnection(Protocol):
+    def execute(self, sql: str, parameters: Iterable[Any] = ()) -> Cursor: ...
+
+    def close(self) -> None: ...
+
+
+class ArtifactPayloadStore(Protocol):
+    def prepare(self, paths: ProjectPaths, scope: Scope, artifact_id: str, key: str,
+                payload: bytes, *, lot_artifacts: bool = False) -> str: ...
+
+    def insert(self, conn: ScopedConnection, scope: Scope, artifact_id: str, payload: bytes) -> None: ...
+
+    def read(self, paths: ProjectPaths, scope: Scope, subject: str, artifact_id: str, key: str) -> bytes: ...
+
+
+class BusinessDialect(Protocol):
+    def lock_document(self, conn: ScopedConnection, scope: Scope) -> None: ...
+
+    def lock_export_marks(self, conn: ScopedConnection, scope: Scope) -> None: ...
+
+    def lock_ocr_unit(self, conn: ScopedConnection, scope: Scope, unit_id: str) -> None: ...
+
+    def enqueue_work(self, conn: ScopedConnection, scope: Scope, task_id: str, kind: str) -> None: ...
+
+    def finish_work(self, conn: ScopedConnection, scope: Scope, task_id: str, *, failed: bool) -> None: ...

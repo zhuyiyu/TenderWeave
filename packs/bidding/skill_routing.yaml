@@ -1,0 +1,167 @@
+# Centralized Bidding Skill Routing, Writing Register & Four-State Policy
+# Declarative bidding skill routing, writing register and four-state policy
+# Pure declarative routing metadata — zero shell execution, zero secrets, zero client data.
+
+routing_schema_version: "1.0"
+pack_id: "bidding"
+allow_skill_shell_exec: false
+
+# Optional future profile / work-mode metadata reservation (§8.6 / §11.9; default full)
+default_profile_id: "full"
+supported_profiles:
+  full:
+    display_name: "全流程严谨五阶段投标工作流"
+    enabled_categories:
+      - qualification
+      - mandatory_star
+      - disqualifying
+      - scoring
+      - technical
+      - commercial
+      - format
+      - delivery
+  ict_tech_only:
+    display_name: "ICT 技术标专用模式（Phase 2b 预留）"
+    enabled_categories:
+      - mandatory_star
+      - scoring
+      - technical
+      - format
+      - delivery
+
+default_work_mode: "author_and_review"
+supported_work_modes:
+  - author
+  - review
+  - author_and_review
+
+# Hard exclusions (cannot be loaded or executed by runtime)
+hard_exclusions:
+  - "experimental_or_test_skills"
+  - "legacy_manual_ingest_bypass"
+  - "unverified_rag_without_original_check"
+  - "direct_shell_or_network_execution"
+  - "silent_overwrite_of_confirmed_items"
+
+# Four independent ledger states (never substitute one for another)
+four_state_ledger_policy:
+  - state: identified
+    ledger_kind: requirement
+    description: "已从招标文件或有效补遗中拆解并绑定原件锚点"
+  - state: drafted
+    ledger_kind: draft
+    description: "已写入章节卡片正文或偏离表应答草稿（仍为 AI 建议态）"
+  - state: evidenced
+    ledger_kind: evidence_link
+    description: "已绑定本项目实配 BOM 与完整有效证明文件（complete 且适用范围匹配）"
+  - state: verified
+    ledger_kind: checkpoint_approval
+    description: "已通过确定性校验且经具名人工检查点确认"
+
+stages:
+  1:
+    active_skills:
+      - stage-1-intake
+      - original-intake-verify
+    register_scope: verbatim_source
+    required_validators:
+      - DET-001
+      - DET-002
+      - DET-012
+  2:
+    active_skills:
+      - stage-2-decompose
+      - rfp-decompose
+      - annotation-incremental-patch
+    register_scope: verbatim_source
+    required_validators:
+      - DET-001
+      - DET-002
+      - DET-003
+      - DET-010
+      - DET-012
+      - DET-013
+  3:
+    active_skills:
+      - stage-3-selection-evidence
+      - ict-selection-evidence
+      - four-hop-star-check
+    register_scope: verbatim_source
+    required_validators:
+      - DET-002
+      - DET-003
+      - DET-004
+      - DET-005
+      - DET-006
+      - DET-007
+      - DET-009
+      - DET-012
+  4:
+    active_skills:
+      - stage-4-drafting
+      - technical-prose-writing
+      - deviation-table-assist
+      - outline-cross-ref
+      - paragraph-assist
+    register_scope_by_draft_kind:
+      technical_narrative: technical_prose
+      technical_solution: technical_prose
+      delivery_plan: technical_prose
+      deviation_entry: bidder_response
+      deviation_row: bidder_response
+      clause_by_clause_response: bidder_response
+      clause_response: bidder_response
+      commercial_commitment: bidder_response
+      qualification_response: bidder_response
+      attachment_index: verbatim_source
+    required_validators:
+      - DET-002
+      - DET-004
+      - DET-008
+      - DET-009
+      - DET-011
+      - DET-012
+      - DET-014
+      - DET-015
+      - DET-018
+  5:
+    active_skills:
+      - stage-5-final-review
+      - independent-final-review
+      - post-render-style-audit
+    register_scope: verbatim_source
+    required_validators:
+      - DET-001
+      - DET-002
+      - DET-003
+      - DET-004
+      - DET-005
+      - DET-006
+      - DET-007
+      - DET-008
+      - DET-009
+      - DET-010
+      - DET-011
+      - DET-012
+      - DET-013
+      - DET-014
+      - DET-015
+      - DET-016
+      - DET-017
+      - DET-018
+
+# Additional declarative skill routing entries
+phase2b_routing:
+  - skill: vendor-checklist-export
+    stage: 2
+    mode: deterministic
+    model: none
+    validators: ["DET-016", "DET-019", "DET-020"]
+    exempt_submission_gate: true
+    rules_version: "phase2b-det-v1"
+  - skill: style-audit
+    stage: 4
+    mode: deterministic
+    model: none
+    validators: ["DET-021", "DET-022"]
+    rules_version: "phase2b-det-v1"

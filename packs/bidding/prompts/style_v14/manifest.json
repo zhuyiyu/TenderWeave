@@ -1,0 +1,37 @@
+{
+  "schema_version": "gaw_style_pack_v1",
+  "style_version": "v1.4-wave35",
+  "desensitized": true,
+  "desensitizer": "core.security.desensitize.DesensitizationScanner",
+  "files": {
+    "chapter_draft_clause_by_clause.md": "0e66a83ab84a4232c9ed084b664ec297d0d3c85f41c7fead894fccfdfe1ccf99",
+    "chapter_draft_standard_prose.md": "88a3710d96674e5625f491e7285e34725cf6d7fd31b63ad5376bc6596bbe8604",
+    "commercial_draft.md": "9bd9f40bd4f104266446c72f415afc02bd65ca014c51bfdab77330e48dea67c6",
+    "deviation_draft.md": "e6aba2e878a707c16e06e6d6c28e23b9d0610f52bd0813827651cc67203a7c21",
+    "inline_rewrite.md": "6b0c796c10db93f155715049c470ec748bf914f1ca0ce39dc62862bd2183574f",
+    "outline_gen.md": "f14d80172eb1096c1cbfa38a7b2546870a0f0a2b505b78feda2af1d7b29da0e0",
+    "review_semantic_rules.md": "d076a08631206d1766c831b756978ccb3c6727142b884338923b0ea54e177d0f"
+  },
+  "slots": {
+    "outline_gen": [
+      "outline_gen.md"
+    ],
+    "chapter_draft": [
+      "chapter_draft_standard_prose.md",
+      "chapter_draft_clause_by_clause.md"
+    ],
+    "deviation_draft": [
+      "deviation_draft.md"
+    ],
+    "commercial_draft": [
+      "commercial_draft.md"
+    ],
+    "inline_rewrite": [
+      "inline_rewrite.md"
+    ]
+  },
+  "review_rules_file": "review_semantic_rules.md",
+  "review_rules_sha8": "d076a086",
+  "combined_sha12": "43bfe86c52ae",
+  "revision": "v1.5.0"
+}

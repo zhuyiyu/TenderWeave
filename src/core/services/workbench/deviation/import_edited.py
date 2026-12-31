@@ -1,0 +1,654 @@
+from __future__ import annotations
+
+import re
+from typing import Any, cast
+from core.errors import InvalidInputError
+from core.models import ActorContext, Scope
+from core.services.workbench.repository import StaleRevisionError, iso, json_dump, json_load, new_id, next_source_version, source_key
+from .risk import _DeviationBase, _FLAG_VERDICT, _build_rich_spans, _match_status, _norm, _risk_status, _sanitize_pipe_artifacts, _strip_response_style
+
+class _DeviationImportEditedMixin(_DeviationBase):
+    def _import_batch_impl(
+        self,
+        scope: Scope,
+        actor: ActorContext,
+        *,
+        filename: str,
+        data: bytes,
+        expected_deviation_revision: int,
+        operation_key: str,
+        allow_rule_fallback: bool,
+        domain: str,
+        staged: list[tuple[Any, str]],
+    ) -> dict[str, Any]:
+        import hashlib
+
+        if allow_rule_fallback:
+            raise InvalidInputError("原厂偏离表必须使用真语义比对，不支持规则兜底", field="allow_rule_fallback")
+        request = {
+            "filename": filename,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "expected": expected_deviation_revision,
+            "domain": domain,
+        }
+        with self.repo.transaction(scope, actor) as (paths, conn, _repo):
+            previous = self.repo.idempotent(conn, scope, actor, "deviation.import", operation_key, request)
+            if previous:
+                return previous
+            self._check_revision(conn, scope, expected_deviation_revision)
+            snapshot_baseline = int(self.repo.state(conn, scope)["baseline_revision"])
+            from core.storage.business import commit_transaction
+
+            commit_transaction(conn)  # parsing and LLM run outside the SQLite write lock
+            parsed_rows, sheet_name = self._import_rows(filename, data)
+            if not parsed_rows:
+                raise InvalidInputError("偏离表没有可识别的数据行", field="file")
+            if any(len(cell) > 4000 for row in parsed_rows for cell in row["cells"]):
+                raise InvalidInputError("导入表格单元格文本超过 4000 字安全上限", field="file")
+            if len(parsed_rows) > 600:
+                raise InvalidInputError("单次导入最多 600 行，请拆分文件后重试", field="file")
+            current_rows = []
+            for current in conn.execute(
+                "SELECT * FROM deviation_current WHERE project_id=? AND lot_id=? AND is_deleted=0 "
+                "AND domain=? ORDER BY display_order,row_id",
+                (scope.project_id, scope.lot_id, domain),
+            ):
+                row = self._row(conn, scope, current["row_id"])
+                if row is not None:
+                    current_rows.append(row)
+            candidates = [
+                {
+                    "row_id": row["row_id"],
+                    "revision": row["revision"],
+                    "req_id": row["requirement"]["req_id"] if row["requirement"] else None,
+                    "section_path": row["section_path"],
+                    "requirement_text": row["requirement_text"],
+                    "concise_item_name": row["concise_item_name"],
+                    "response_text": row["response_text"],
+                }
+                for row in current_rows
+                if len(str(row["requirement_text"] or "")) <= 4000
+            ]
+            from core.services.workbench.llm_client import CallContext, ChatMessage
+            from pydantic import BaseModel, Field
+
+            class VendorDiff(BaseModel):
+                vendor_row_index: int
+                matched_requirement_id: str | None = None
+                match_status: str = "unmatched"
+                risk_summary: str | None = None
+                shrinkage_details: list[str] | None = None
+                suggested_response: str | None = None
+                response_col: int | None = Field(default=None, strict=True)
+
+            class Envelope(BaseModel):
+                vendor_diff_rows: list[VendorDiff] = Field(default_factory=list)
+
+            batch_size = 25
+            batches = [parsed_rows[index : index + batch_size] for index in range(0, len(parsed_rows), batch_size)]
+            batch_results: list[tuple[list[VendorDiff], list[str]]] = [([], []) for _ in batches]
+
+            def _compare_batch(batch_index: int, batch: list[dict[str, Any]]) -> None:
+                selected_candidates: dict[str, dict[str, Any]] = {}
+                for source_row in batch:
+                    column = source_row.get("requirement_col")
+                    quote = (
+                        source_row["cells"][column - 1]
+                        if type(column) is int and 1 <= column <= len(source_row["cells"])
+                        else ""
+                    )
+                    exact = [row for row in candidates if quote and _norm(quote) == _norm(row["requirement_text"])]
+                    if len(exact) == 1:
+                        ranked = exact
+                    else:
+                        source_text = source_row["text"]
+                        ranked = sorted(
+                            candidates,
+                            key=lambda row: len(
+                                set(source_text) & set(row["requirement_text"] + row["concise_item_name"])
+                            ),
+                            reverse=True,
+                        )[:3]
+                    for candidate in ranked:
+                        selected_candidates[candidate["row_id"]] = candidate
+                current_context = "\n".join(
+                    f"CURRENT:{row['row_id']}|REQ:{row['req_id']}|{row['requirement_text'][:4000]}"
+                    for row in sorted(
+                        selected_candidates.values(), key=lambda item: (str(item["req_id"]), str(item["row_id"]))
+                    )
+                )
+                context = "\n".join(
+                    f"ROW:{row['vendor_row_index']}|requirement_col:{row.get('requirement_col')}|"
+                    f"response_col:{row.get('response_col')}|{json_dump(row['cells'])}"
+                    for row in batch
+                )
+                batch_result = self.core.workbench.llm.chat_json_sync(
+                    "deviation",
+                    [
+                        ChatMessage("system", "只输出严格 JSON；对原厂数据行逐行比对，不编造 ID。"),
+                        ChatMessage(
+                            "user",
+                            "逐行返回 vendor_row_index、matched_requirement_id、match_status、"
+                            "risk_summary、shrinkage_details、response_col；response_col 为应答的"
+                            "1-based 物理列号（A=1），无法确认时为 null。"
+                            "当已标明的招标要求列与唯一目标要求全文一致、应答非空且没有缩水或负偏离时，"
+                            "明确返回 match_status='exact_match'、risk_summary='无风险'、"
+                            "shrinkage_details=[]；不能确认时返回 partial 或 unmatched，不得猜测。\n当前偏离表：\n"
+                            + current_context
+                            + "\n本批原厂数据：\n"
+                            + context,
+                        ),
+                    ],
+                    Envelope,
+                    context=CallContext(
+                        scope,
+                        actor,
+                        f"{operation_key}:batch:{batch_index}",
+                        purpose="regular",
+                        thinking="none",
+                        task_call_kind="deviation_import",
+                    ),
+                    max_output_tokens=None,
+                )
+                batch_diffs = list(batch_result.value.vendor_diff_rows)
+                if not batch_diffs:
+                    converted = []
+                    for item in getattr(batch_result.value, "draft_rows", []) or []:
+                        if isinstance(item, dict) and "vendor_row_index" in item:
+                            try:
+                                converted.append(VendorDiff(**item))
+                            except Exception:
+                                continue
+                    batch_diffs = converted
+                batch_indexes = {row["vendor_row_index"] for row in batch}
+                returned_indexes = {item.vendor_row_index for item in batch_diffs}
+                if returned_indexes != batch_indexes and sorted(returned_indexes) == list(range(1, len(batch) + 1)):
+                    mapping = {index + 1: int(row["vendor_row_index"]) for index, row in enumerate(batch)}
+                    for item in batch_diffs:
+                        item.vendor_row_index = mapping.get(item.vendor_row_index, item.vendor_row_index)
+                missing = batch_indexes - {item.vendor_row_index for item in batch_diffs}
+                batch_logs = [getattr(getattr(batch_result, "invocation", None), "log_id", None)]
+                if missing:
+                    missing_rows = [row for row in batch if row["vendor_row_index"] in missing]
+                    retry_context = "\n".join(
+                        f"ROW:{row['vendor_row_index']}|requirement_col:{row.get('requirement_col')}|"
+                        f"response_col:{row.get('response_col')}|{json_dump(row['cells'])}"
+                        for row in missing_rows
+                    )
+                    retry = self.core.workbench.llm.chat_json_sync(
+                        "deviation",
+                        [
+                            ChatMessage("system", "只输出严格 JSON，逐行补齐指定原厂行，不编造 ID。"),
+                            ChatMessage(
+                                "user",
+                                "只比对以下缺失原厂行，必须每行返回 vendor_diff_rows：\n当前偏离表：\n"
+                                + current_context
+                                + "\n本批缺失原厂行：\n"
+                                + retry_context,
+                            ),
+                        ],
+                        Envelope,
+                        context=CallContext(
+                            scope,
+                            actor,
+                            f"{operation_key}:batch:{batch_index}:retry",
+                            purpose="regular",
+                            thinking="none",
+                            task_call_kind="deviation_import",
+                        ),
+                        max_output_tokens=None,
+                    )
+                    batch_logs.append(getattr(getattr(retry, "invocation", None), "log_id", None))
+                    batch_diffs.extend(
+                        item for item in retry.value.vendor_diff_rows if item.vendor_row_index in missing
+                    )
+                if (
+                    len({item.vendor_row_index for item in batch_diffs}) != len(batch_diffs)
+                    or {item.vendor_row_index for item in batch_diffs} != batch_indexes
+                ):
+                    raise InvalidInputError("模型返回的原厂行号缺失、重复或越界", field="vendor_diff_rows")
+                batch_results[batch_index] = (batch_diffs, [item for item in batch_logs if item])
+
+            from concurrent.futures import ThreadPoolExecutor
+
+            failed_batches: list[dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = [(index, pool.submit(_compare_batch, index, batch)) for index, batch in enumerate(batches)]
+                for index, future in futures:
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        failed_batches.append(
+                            {
+                                "batch_index": index,
+                                "code": str(getattr(exc, "code", "IMPORT_BATCH_FAILED")),
+                                "message": str(getattr(exc, "message", "该分片比对失败")),
+                                "row_indexes": [row["vendor_row_index"] for row in batches[index]],
+                            }
+                        )
+            diffs: list[VendorDiff] = []
+            log_ids: list[str] = []
+            for batch_diffs, batch_logs in batch_results:
+                diffs.extend(batch_diffs)
+                log_ids.extend(batch_logs)
+            expected_indexes = {int(row["vendor_row_index"]) for row in parsed_rows}
+            actual_indexes = [item.vendor_row_index for item in diffs]
+            if (
+                len(actual_indexes) != len(set(actual_indexes))
+                or not set(actual_indexes) <= expected_indexes
+                or (not failed_batches and set(actual_indexes) != expected_indexes)
+            ):
+                raise InvalidInputError("模型返回的原厂行号缺失、重复或越界", field="vendor_diff_rows")
+            from core.storage.business import begin_transaction, lock_workbench_state
+
+            begin_transaction(conn)
+            lock_workbench_state(conn, scope)
+            previous = self.repo.idempotent(conn, scope, actor, "deviation.import", operation_key, request)
+            if previous:
+                return previous
+            self._check_revision(conn, scope, expected_deviation_revision)
+            if int(self.repo.state(conn, scope)["baseline_revision"]) != snapshot_baseline:
+                raise StaleRevisionError("招标基线在导入期间已更新，请刷新后重试")
+            req_to_row = {row["req_id"]: row for row in candidates if row["req_id"]}
+            row_to_candidate = {row["row_id"]: row for row in candidates}
+            source_doc_id = new_id("DOC")
+            sha = hashlib.sha256(data).hexdigest()
+            source_key_value = source_key(filename)
+            source_version, supersedes = next_source_version(conn, scope, source_key_value)
+            from pathlib import PurePath
+            from core.storage.worldirs import write_work_bytes_atomic
+
+            suffix = PurePath(filename).suffix.lower()
+            work_name = f"deviation-import-{source_doc_id}{suffix}"
+            write_work_bytes_atomic(paths, scope.lot_id, work_name, data)
+            staged.append((paths, work_name))
+            conn.execute(
+                """INSERT INTO sources(project_id,lot_id,source_doc_id,source_key,version,version_label,
+                       source_kind,relative_path,origin_label,sha256,ingest_state,ext_json,
+                       supersedes_source_doc_id,operator,created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    scope.project_id,
+                    scope.lot_id,
+                    source_doc_id,
+                    source_key_value,
+                    source_version,
+                    f"V{source_version}",
+                    "reference",
+                    f"02_work/{work_name}",
+                    filename,
+                    sha,
+                    "indexed",
+                    json_dump({"sheet_name": sheet_name}),
+                    supersedes,
+                    actor.operator,
+                    iso(),
+                ),
+            )
+            import_id = new_id("IMP")
+            baseline = int(self.repo.state(conn, scope)["baseline_revision"])
+            conn.execute(
+                """INSERT INTO deviation_imports(project_id,lot_id,import_id,revision,base_deviation_revision,
+                       source_doc_id,status,operator,created_at,source_version,source_sha256,baseline_revision,domain)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    scope.project_id,
+                    scope.lot_id,
+                    import_id,
+                    1,
+                    expected_deviation_revision,
+                    source_doc_id,
+                    "ready",
+                    actor.operator,
+                    iso(),
+                    source_version,
+                    sha,
+                    baseline,
+                    domain,
+                ),
+            )
+            for item in diffs:
+                source_row = next(
+                    row for row in parsed_rows if int(row["vendor_row_index"]) == int(item.vendor_row_index)
+                )
+                status = _match_status(item.match_status)
+                matched_id = item.matched_requirement_id or ""
+                matched = req_to_row.get(matched_id) or row_to_candidate.get(matched_id)
+                if status == "unmatched" and matched_id and matched is not None:
+                    # Some gateways label a lexical match as unmatched while
+                    # still returning the verified requirement ID. Normalize
+                    # the pair instead of discarding a valid candidate.
+                    status = "partial"
+                if status == "unmatched":
+                    matched = None
+                if matched is None and not matched_id and status == "unmatched" and candidates:
+                    source_text = source_row["text"]
+                    best = max(
+                        candidates,
+                        key=lambda row: len(set(source_text) & set(row["requirement_text"] + row["concise_item_name"])),
+                    )
+                    overlap = len(set(source_text) & set(best["requirement_text"] + best["concise_item_name"]))
+                    if overlap >= 4:
+                        matched = best
+                        status = "partial"
+                if matched is None and matched_id:
+                    raise InvalidInputError("模型返回了不属于当前偏离表的条款 ID", field="matched_requirement_id")
+                cells = source_row["cells"]
+                requirement_col = source_row.get("requirement_col")
+                response_col = source_row.get("response_col")
+                model_col = getattr(item, "response_col", None)
+                response = (
+                    cells[model_col - 1]
+                    if type(model_col) is int and 1 <= model_col <= len(cells) and model_col == response_col
+                    else None
+                )
+                source_quote = (
+                    cells[requirement_col - 1]
+                    if type(requirement_col) is int and 1 <= requirement_col <= len(cells)
+                    else ""
+                )
+                raw_risk_summary = getattr(item, "risk_summary", None)
+                raw_shrinkage = getattr(item, "shrinkage_details", None)
+                shrinkage_list = list(raw_shrinkage) if isinstance(raw_shrinkage, list) else []
+                risk_summary_str = raw_risk_summary if isinstance(raw_risk_summary, str) else ""
+                if matched is not None:
+                    compare_text = response if response is not None else source_row["text"]
+                    status = _risk_status(
+                        compare_text, matched["requirement_text"], status, shrinkage_list, risk_summary_str
+                    )
+                exact_candidates = [
+                    candidate
+                    for candidate in candidates
+                    if source_quote and _norm(source_quote) == _norm(candidate["requirement_text"])
+                ]
+                explicit_safe = (
+                    isinstance(raw_risk_summary, str)
+                    and raw_risk_summary.strip().rstrip("。 .") == "无风险"
+                    and isinstance(raw_shrinkage, list)
+                    and len(raw_shrinkage) == 0
+                )
+                proven_exact = (
+                    item.match_status == "exact_match"
+                    and matched is not None
+                    and len(exact_candidates) == 1
+                    and exact_candidates[0]["row_id"] == matched["row_id"]
+                    and response is not None
+                    and bool(response.strip())
+                    and explicit_safe
+                )
+                if status == "exact_match" and not proven_exact:
+                    status = "partial"
+                risk_summary = raw_risk_summary
+                if status in {"shrinkage", "negative_deviation"} and (
+                    not risk_summary_str.strip() or risk_summary_str.strip().rstrip("。 .") == "无风险"
+                ):
+                    risk_summary = "；".join(shrinkage_list) or "检测到参数或服务缩水，需人工核对"
+                locator = dict(source_row["locator"])
+                locator["source_ref"] = {"source_doc_id": source_doc_id, "version": source_version, "sha256": sha}
+                proposal = {
+                    "text": response or "",
+                    "row_id": matched["row_id"] if matched else None,
+                    "vendor_row_index": item.vendor_row_index,
+                    "vendor_row_locator": locator,
+                    "matched_requirement_id": matched["req_id"] if matched else None,
+                    "match_status": status,
+                    "risk_summary": risk_summary,
+                    "shrinkage_details": list(raw_shrinkage) if isinstance(raw_shrinkage, list) else None,
+                    "suggested_response": response,
+                    "requirement_col": requirement_col,
+                    "response_col": response_col,
+                    "model_response_col": model_col if type(model_col) is int else None,
+                    "cells": source_row["cells"],
+                }
+                conn.execute(
+                    """INSERT INTO deviation_import_diffs(project_id,lot_id,import_id,diff_id,row_id,
+                           base_row_revision,match_state,proposal_json,risks_json)
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (
+                        scope.project_id,
+                        scope.lot_id,
+                        import_id,
+                        f"DIFF-{item.vendor_row_index:03d}",
+                        matched["row_id"] if matched else None,
+                        matched["revision"] if matched else None,
+                        "unique"
+                        if matched and len([c for c in candidates if c["req_id"] == matched["req_id"]]) == 1
+                        else ("ambiguous" if matched else "unmatched"),
+                        json_dump(proposal),
+                        json_dump(
+                            [{"code": "DEVIATION_RISK", "summary": risk_summary}]
+                            if risk_summary and "无风险" not in risk_summary and status not in {"exact_match"}
+                            else []
+                        ),
+                    ),
+                )
+            receipt = self.repo.create_task(
+                conn,
+                scope,
+                actor,
+                kind="deviation_compare",
+                zone_id="deviation:import",
+                operation_key=operation_key,
+                subject=("import", import_id),
+                result={
+                    "import_id": import_id,
+                    "revision": 1,
+                    "source_ref": {"source_doc_id": source_doc_id, "version": source_version, "sha256": sha},
+                    "invocation_log_ids": [item for item in log_ids if item],
+                    "failed_batches": failed_batches,
+                },
+            )
+            self.repo.remember(
+                conn, scope, actor, "deviation.import", operation_key, request, receipt, receipt["task_id"]
+            )
+            return receipt
+
+    @staticmethod
+    def _row_marker(row: dict[str, Any]) -> str:
+        marker = str(row.get("original_marker") or row.get("marker") or "").strip()
+        if marker in {"★", "▲", "#", "＃"}:
+            return "#" if marker == "＃" else marker
+        level = str(row.get("importance_level") or row.get("level") or "")
+        if level == "star_disqualify":
+            return "★"
+        if level == "triangle_key":
+            return "▲"
+        return ""
+
+    @staticmethod
+    def _rich_text_for_answer(answer: str, spans: list[dict[str, Any]] | None, quote: str = "") -> Any:
+        from openpyxl.cell.rich_text import CellRichText, TextBlock
+        from openpyxl.cell.text import InlineFont
+
+        clean_answer = _strip_response_style(_sanitize_pipe_artifacts(answer))
+        spans = list(spans or [])
+        if not spans or "".join(str(item.get("text") or "") for item in spans) != clean_answer:
+            spans = _build_rich_spans(clean_answer, quote=quote)
+        if len(spans) == 1 and spans[0].get("color") != "red":
+            return clean_answer
+        blocks = []
+        for span in spans:
+            color = "FFFF0000" if str(span.get("color") or "").lower() == "red" else "FF000000"
+            blocks.append(
+                TextBlock(InlineFont(rFont="微软雅黑", sz=10, color=cast(Any, color)), str(span.get("text") or ""))
+            )
+        return CellRichText(*blocks)
+
+    def import_edited_xlsx(self, scope: Scope, actor: ActorContext, *, filename: str,
+                           data: bytes, confirmation_id: str | None = None) -> dict[str, Any]:
+        """Import a human-edited deviation xlsx and lock only changed rows."""
+        import hashlib
+        import io
+        from difflib import SequenceMatcher
+        from openpyxl import load_workbook
+
+        try:
+            workbook = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+            sheet = cast(Any, workbook.active)
+            rows = [list(row) for row in sheet.iter_rows(values_only=True)]
+            workbook.close()
+        except Exception as exc:
+            raise InvalidInputError("偏离表文件无法读取", field="file") from exc
+
+        def norm(value: Any) -> str:
+            return re.sub(r"\s+", "", str(value or "")).casefold()
+
+        def quote_hash(value: Any) -> str:
+            return hashlib.sha1(norm(value).encode()).hexdigest()[:16]
+
+        header_index = 0
+        headers: list[str] = []
+        for idx, row in enumerate(rows[:8]):
+            cells = [str(cell or "").strip() for cell in row]
+            if sum(1 for cell in cells if cell) >= 2 and any(
+                    token in "".join(cells) for token in ("序号", "招标", "投标", "偏离", "应答")):
+                header_index, headers = idx, cells
+                break
+
+        def col(*tokens: str, exclude: tuple[str, ...] = ()) -> int | None:
+            for cidx, name in enumerate(headers):
+                if any(token in name for token in tokens) and not any(ex in name for ex in exclude):
+                    return cidx
+            return None
+
+        seq_col = col("序号", "项次")
+        clause_col = col("条款", "条目", "章节", "位置")
+        tender_col = col("招标规格", "招标要求", "招标技术", "技术要求", "需求原文")
+        bid_col = col("投标规格", "我方应答", "投标响应", "响应规格", "应答")
+        verdict_col = col("偏离结论", "偏离情况", "是否偏离", "偏离与否")
+        note_col = col("偏离说明", "偏离原因", "备注", "说明", exclude=("招标", "投标"))
+        req_col = col("REQ", "需求编号", "条款编号")
+        verdict_map = {"无偏离": "none", "正偏离": "positive", "负偏离": "negative",
+                       "待复核": "pending_evidence", "待确认": "pending_evidence",
+                       "none": "none", "positive": "positive", "negative": "negative",
+                       "pending_evidence": "pending_evidence"}
+        result: dict[str, Any] = {
+            "matched_rows": 0, "changed_and_locked_rows": 0,
+            "unchanged_rows": 0, "unmatched_rows": 0,
+            "locked_row_ids": [], "updated_row_ids": [], "changed_fields": [],
+        }
+        with self.repo.transaction(scope, actor) as (_paths, conn, _repo):
+            from core.services.workbench.deviation.confirmation import require_deviation_write_confirmation
+            require_deviation_write_confirmation(
+                self.repo, scope, actor, conn=conn, confirmation_id=confirmation_id, check_all=True)
+            active_rows = conn.execute(
+                "SELECT c.row_id,c.display_order,c.readiness,c.verdict AS current_verdict,"
+                "d.req_id,d.requirement_revision,d.response_text,d.body_json,d.verdict,"
+                "d.evidence_ids_json,d.vendor_anchors_json,r.clause_label,r.source_quote "
+                "FROM deviation_current c JOIN deviation_rows_v11 d ON d.project_id=c.project_id "
+                "AND d.lot_id=c.lot_id AND d.row_id=c.row_id AND d.revision=c.current_revision "
+                "LEFT JOIN v11_requirements r ON r.project_id=c.project_id AND r.lot_id=c.lot_id "
+                "AND r.req_id=d.req_id AND r.is_current=1 "
+                "WHERE c.project_id=? AND c.lot_id=? AND c.is_deleted=0 "
+                "ORDER BY c.display_order,c.row_id",
+                (scope.project_id, scope.lot_id)).fetchall()
+            by_req = {str(row["req_id"]): row for row in active_rows if row["req_id"]}
+            by_clause: dict[tuple[str, str], Any] = {}
+            by_quote: dict[str, Any] = {}
+            for row in active_rows:
+                quote_h = quote_hash(row["source_quote"])
+                by_quote.setdefault(quote_h, row)
+                if row["clause_label"]:
+                    by_clause[(norm(row["clause_label"]), quote_h)] = row
+            for _rindex, row in enumerate(rows[header_index + 1:], start=header_index + 2):
+                if not any(str(cell or "").strip() for cell in row):
+                    continue
+
+                def cell_at(index: int | None, current: Any = row) -> str:
+                    if index is None or index >= len(current) or current[index] is None:
+                        return ""
+                    return str(current[index]).strip()
+
+                req_text = cell_at(req_col) if req_col is not None else ""
+                clause_text = cell_at(clause_col) if clause_col is not None else ""
+                tender_text = cell_at(tender_col) if tender_col is not None else ""
+                bid_text = cell_at(bid_col) if bid_col is not None else ""
+                if not any((req_text, clause_text, tender_text, bid_text)):
+                    continue
+                matched = by_req.get(req_text) if req_text else None
+                if matched is None and tender_text:
+                    qh = quote_hash(tender_text)
+                    if clause_text and (norm(clause_text), qh) in by_clause:
+                        matched = by_clause[(norm(clause_text), qh)]
+                    elif qh in by_quote:
+                        matched = by_quote[qh]
+                if matched is None and clause_text and tender_text:
+                    best = None
+                    for cand in active_rows:
+                        if norm(cand["clause_label"]) != norm(clause_text):
+                            continue
+                        ratio = SequenceMatcher(None, norm(cand["source_quote"])[:300],
+                                                norm(tender_text)[:300]).ratio()
+                        if ratio >= 0.92 and (best is None or ratio > best[0]):
+                            best = (ratio, cand)
+                    if best is not None:
+                        matched = best[1]
+                if matched is None and seq_col is not None:
+                    raw_seq = cell_at(seq_col)
+                    if raw_seq.isdigit():
+                        idx = int(raw_seq) - 1
+                        if 0 <= idx < len(active_rows):
+                            matched = active_rows[idx]
+                if matched is None:
+                    result["unmatched_rows"] += 1
+                    continue
+                result["matched_rows"] += 1
+                row_id = str(matched["row_id"])
+                current_response = str(matched["response_text"] or "")
+                body_json = json_load(matched["body_json"], {}) or {}
+                current_note = str(body_json.get("deviation_note") or "")
+                current_flag = str(body_json.get("deviation_flag") or "")
+                current_verdict_zh = {"none": "无偏离", "positive": "正偏离",
+                                      "negative": "负偏离", "pending_evidence": "待复核"}.get(
+                                          current_flag, current_flag)
+                verdict_text = cell_at(verdict_col) if verdict_col is not None else ""
+                note_text = cell_at(note_col) if note_col is not None else ""
+                new_flag = verdict_map.get(verdict_text, current_flag or "none")
+                new_note = note_text if note_text != current_verdict_zh else current_note
+                changed_fields: list[str] = []
+                if bid_text and bid_text != current_response:
+                    changed_fields.append("response_text")
+                if verdict_text and verdict_text != current_flag and new_flag != current_flag:
+                    changed_fields.append("deviation_verdict")
+                if note_text and note_text != current_note and note_text != current_verdict_zh:
+                    changed_fields.append("deviation_note")
+                if not changed_fields:
+                    result["unchanged_rows"] += 1
+                    continue
+                new_response = bid_text if "response_text" in changed_fields else current_response
+                if new_flag not in _FLAG_VERDICT:
+                    new_flag = current_flag if current_flag in _FLAG_VERDICT else "none"
+                body_json.update({
+                    "deviation_flag": new_flag, "deviation_note": new_note,
+                    "readiness_color": "black_ready", "red_reason": None,
+                    "rich_spans": [{"text": new_response, "color": "black",
+                                    "source": "human_edit", "asset_id": None, "vendor_id": None}],
+                })
+                self._write_row(
+                    conn, scope, actor, row_id, str(matched["req_id"] or ""),
+                    int(matched["requirement_revision"] or 1), body_json,
+                    response_text=new_response,
+                    verdict=_FLAG_VERDICT.get(new_flag, "needs_review"),
+                    evidence_ids=json_load(matched["evidence_ids_json"], []) or [],
+                    vendor_anchors=json_load(matched["vendor_anchors_json"], []) or [],
+                    needs_sync=False, normalize_response=False,
+                )
+                conn.execute(
+                    "UPDATE deviation_current SET human_locked=1,human_locked_at=?,human_locked_by=? "
+                    "WHERE project_id=? AND lot_id=? AND row_id=?",
+                    (iso(), actor.operator, scope.project_id, scope.lot_id, row_id))
+                self._audit(conn, scope, actor, row_id, "row.import_edited", {
+                    "file": filename, "changed_fields": changed_fields,
+                    "human_locked": True,
+                })
+                result["changed_and_locked_rows"] += 1
+                result["locked_row_ids"].append(row_id)
+                result["updated_row_ids"].append(row_id)
+                result["changed_fields"].append({"row_id": row_id, "fields": changed_fields})
+        return result
+
+    def import_edited_deviation(self, scope: Scope, actor: ActorContext, **kwargs: Any) -> dict[str, Any]:
+        return self.import_edited_xlsx(scope, actor, **kwargs)
+
+    def import_deviation_edited(self, scope: Scope, actor: ActorContext, **kwargs: Any) -> dict[str, Any]:
+        return self.import_edited_xlsx(scope, actor, **kwargs)

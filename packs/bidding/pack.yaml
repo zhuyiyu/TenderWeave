@@ -1,0 +1,144 @@
+manifest_schema_version: "2.0"
+pack_id: bidding
+version: "1.0.0"
+display_name: "ICT 投标严谨五阶段工作流"
+mode: workflow
+description: "严格执行资料入库 → 招标拆解 → 选型取证 → 按证据编写 → 终审放行五阶段与五检查点人工复核。"
+isolate_from_project_ledgers: false
+allow_skill_shell_exec: false
+runtime_id: bidding
+validator_profile_id: bidding
+capabilities:
+  - skills
+  - workflow
+  - assets
+  - placeholders
+  - export
+  - section_rewrite
+  - addendum_rerun
+allowed_tools:
+  - read_original_readonly
+  - search_project_fts
+  - query_project_ledger
+  - save_ai_suggestion_to_ledger
+  - run_deterministic_validators
+  - query_project_assets
+  - fill_placeholder
+  - rewrite_draft_section
+  - export_docx_artifact
+ui_columns:
+  - field_key: item_id
+    label: "稳定编号"
+    value_type: code
+    max_display_chars: 32
+    item_kinds: ["requirement", "config", "evidence_link", "draft", "review_finding"]
+  - field_key: verification_status
+    label: "核验状态"
+    value_type: status
+    max_display_chars: 32
+    item_kinds: ["requirement", "config", "evidence_link", "draft", "review_finding"]
+  - field_key: title
+    label: "条款标题"
+    value_type: text
+    max_display_chars: 120
+    item_kinds: ["requirement"]
+  - field_key: mandatory
+    label: "强制条款"
+    value_type: badge
+    max_display_chars: 16
+    item_kinds: ["requirement"]
+  - field_key: time_start_trigger
+    label: "服务起算点"
+    value_type: text
+    max_display_chars: 80
+    item_kinds: ["requirement", "config"]
+  - field_key: claimed_compliance
+    label: "建议应答态"
+    value_type: badge
+    max_display_chars: 32
+    item_kinds: ["draft"]
+  - field_key: target_section_no
+    label: "正文章节号"
+    value_type: code
+    max_display_chars: 24
+    item_kinds: ["draft"]
+export_profiles:
+  - profile_id: bidding_response_docx
+    display_name: "标准投标应答与偏离表（Word）"
+    format: docx
+    template_id: bidding_response_standard_v1
+    requires_completed_run: true
+    allow_review_copy: true
+  - profile_id: bidding_review_summary
+    display_name: "终审复核与证据溯源摘要（Word）"
+    format: docx
+    template_id: bidding_review_summary_v1
+    requires_completed_run: false
+    allow_review_copy: true
+  - profile_id: vendor_materials_checklist_docx
+    display_name: "需厂商提供材料清单（Word）"
+    format: docx
+    template_id: vendor_materials_checklist_v1
+    requires_completed_run: false
+    allow_review_copy: false
+stages:
+  - stage_num: 1
+    stage_id: intake_and_index
+    display_name: "阶段 1：资料入库与检索"
+    exec_node: stage_1_exec
+    gate_node: stage_1_gate
+    checkpoint_id: CP1
+    skill_name: stage-1-intake
+    prompt_file: prompts/stage_1_intake.md
+    output_schema_ref: "packs.bidding.schemas:IntakeManifestOutput"
+    model_tier: fast
+    validators: ["DET-001", "DET-002", "DET-012"]
+    allowed_return_stages: []
+  - stage_num: 2
+    stage_id: rfp_decomposition
+    display_name: "阶段 2：招标文件拆解"
+    exec_node: stage_2_exec
+    gate_node: stage_2_gate
+    checkpoint_id: CP2
+    skill_name: stage-2-decompose
+    prompt_file: prompts/stage_2_decompose.md
+    output_schema_ref: "packs.bidding.schemas:ClauseExtractionOutput"
+    model_tier: extract
+    validators: ["DET-001", "DET-002", "DET-003", "DET-010", "DET-012"]
+    allowed_return_stages: [1]
+  - stage_num: 3
+    stage_id: selection_and_evidence
+    display_name: "阶段 3：ICT 选型、配置与取证"
+    exec_node: stage_3_exec
+    gate_node: stage_3_gate
+    checkpoint_id: CP3
+    skill_name: stage-3-selection-evidence
+    prompt_file: prompts/stage_3_selection.md
+    output_schema_ref: "packs.bidding.schemas:SelectionEvidenceOutput"
+    model_tier: extract
+    validators: ["DET-002", "DET-003", "DET-004", "DET-005", "DET-006", "DET-007", "DET-009", "DET-012"]
+    allowed_return_stages: [1, 2]
+  - stage_num: 4
+    stage_id: evidence_based_drafting
+    display_name: "阶段 4：按证据编写投标文件"
+    exec_node: stage_4_exec
+    gate_node: stage_4_gate
+    checkpoint_id: CP4
+    skill_name: stage-4-drafting
+    prompt_file: prompts/stage_4_drafting.md
+    output_schema_ref: "packs.bidding.schemas:DraftingOutput"
+    model_tier: draft
+    validators: ["DET-002", "DET-004", "DET-008", "DET-009", "DET-012"]
+    allowed_return_stages: [1, 2, 3]
+  - stage_num: 5
+    stage_id: final_review_and_release
+    display_name: "阶段 5：终审与放行"
+    exec_node: stage_5_exec
+    gate_node: stage_5_gate
+    checkpoint_id: CP5
+    skill_name: stage-5-final-review
+    prompt_file: prompts/stage_5_review.md
+    output_schema_ref: "packs.bidding.schemas:FinalReviewOutput"
+    model_tier: review
+    validators: ["DET-001", "DET-002", "DET-003", "DET-004", "DET-005", "DET-006", "DET-007", "DET-008", "DET-009", "DET-010", "DET-011", "DET-012"]
+    allowed_return_stages: [1, 2, 3, 4]

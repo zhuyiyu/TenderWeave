@@ -1,0 +1,85 @@
+---
+name: gaw-cli
+description: "通过 tw --json CLI 安全接入织标工作台 · TenderWeave：--root 隔离或 --server 直连，遵守全局选项位置、统一信封与退出码、预演→写入→复核节奏和五模块 Skill 导航（兼容 gaw 命令）。"
+---
+# 织标工作台 · TenderWeave CLI 接入与通用约定
+
+## 1. 接入模式
+
+- 在宿主 Agent 运行环境中，如系统已注入 `GAW_SERVER_URL` 与访问令牌 `GAW_API_TOKEN`，可直接执行 `tw --json ...`；未注入时使用 `--root` 或 `--server` 显式接入。
+- `tw` 是主命令入口；`gaw` 作为兼容命令保留，子命令与参数完全一致、仅帮助与版本显示名区分，已有脚本与已安装工件可继续执行 `gaw --json ...`，输出信封、退出码与环境变量不变。
+- **必须通过 CLI 或 HTTP API 读写业务数据**，保留权限校验与审计；**严禁**直接打开或修改任何本地 `project.db`、`settings.db` 等 SQLite 文件绕过 API。
+- 若遇 `CONNECTION_FAILED` 或 `UNAUTHENTICATED`，先检查 `GAW_SERVER_URL` 与令牌环境变量，或查看 `tw --json auth status`；不要改读本地数据库绕过。
+- 服务直连：`--server <url>`（或 `GAW_SERVER_URL`）。服务令牌默认读 `GAW_API_TOKEN` 或 `--token-file <0600 文件>`；需人类审批/覆盖/正式导出时使用 `tw auth login-session` 写入的人类会话（目录 `0700`、文件 `0600`）。
+- **禁止**在命令行传明文密码或 token；密码只支持交互式隐藏输入或标准输入。
+- **本地隔离**：`--root <DIR>` 直接构建隔离 `CoreService`，在目录内创建独立 `settings.db` 与项目；CI、评测、校标一律用它。`--root` 目录应仅本人可写（建议 `0700`）。
+- **绝对禁止**操作生产服务、把命令指向生产服务地址或读取系统默认生产数据目录。
+
+## 2. 固定节奏与重试铁律
+
+1. 所有写命令固定按 **预演 → 写入 → 复核** 三步：先加 `--dry-run` 预演查看 `planned_changes` 与影响范围，确认无误后再正式执行，最后用 `verify`/`show`/`report` 回读状态与 revision。
+2. 自愈重试最多 **2 次**：每次重试必须先依据退出码、`anomalies[]`、`next_actions[]` 与最新 revision 修正输入或环境；连续 2 次失败立即停机，不得盲目重放同一请求，向用户回报 `request_id`、`error_code` 与已收集证据。
+3. 人类确认、审批、锁门禁（退出码 `3`）必须停机等待自然人；禁止模型自行“确认”、伪造确认人或绕过人工门禁。
+
+## 3. 全局选项位置、统一信封与退出码
+
+- **全局选项必须写在子命令之前**：用法骨架为 “tw --root <dir> --json [--dry-run] [--summary] [--fields ...] <子命令>”；全局选项写在子命令之后视为错误（兼容命令 `gaw` 规则相同）。
+- 固定加 `--json`：stdout 只输出单个合法 JSON 信封，进度、心跳、告警全部走 stderr。
+- `--summary` 折叠 `rows/requirements/items/findings/blocks/chapters` 等大数组至最多 10 条并保留计数与门禁；`--fields a,b,c` 做顶层或一层点路径字段投影；`--dry-run` 用于写命令预演，严禁提交数据库或写盘。
+- 长任务（拆标、原厂核验、偏离草拟、大纲、章节起草、体检、RAG 重建、断点续拆）加 `--wait`；`--timeout 0` 表示按命令自适应。通用参数还有 `--idempotency-key`、`--bypass-cache`、`--out`（同目录临时文件→`fsync`→格式校验→原子替换）。
+- 所有项目作用域命令支持 `-p/--project` 与 `-l/--lot`（缺省回退 `GAW_PROJECT_ID` / `GAW_LOT_ID`，标包默认 `LOT-01`）。
+- 所有 JSON 回执统一信封：保留业务字段并追加 `quality_gate`（`pass|warn|fail`）、`anomalies[]`、`next_actions[]`、`bound`、`unreviewed_scope`；`anomalies` 含 `code/severity/target_id/evidence/auto_fixable`。
+- 用退出码分支，不要盲猜文本：
+
+| 退出码 | 语义 | Agent 动作 |
+|---|---|---|
+| `0` | 成功 / 门禁通过 | 继续下一步 |
+| `2` | 参数 / Schema / 状态或 revision 错误 | 修正参数或刷新 revision；不要重试同请求 |
+| `3` | 人工确认 / 审批 / 锁门禁停机（含权限与安全红线） | 立即停机；改用人类会话或请自然人审批，禁止自签 |
+| `4` | 依赖 / 上游 / 内部错误（服务、模型槽位、网络、超时、未预期内部错） | 检查 `--server`、模型槽位与网络；可带 `task_id` 续查，最多自愈 2 次 |
+| `5` | 已执行但待核告警（`quality_gate=warn`） | **不是失败**：先查告警、待核项与 `next_actions` 再决定，不要盲目重跑 |
+| `6` | 确定性失败（至少 1 条 blocking anomaly / 校验不通过） | 按 `anomalies` 与 `next_actions` 修复后重跑 |
+
+## 4. 人类审批与安全红线
+
+- 人类会话专属：`★` 告警 `dismiss`（必须人类主体 + ≥4 字说明并落审计）、override 放行、正式（`formal`）偏离表/合稿导出。
+- 正式导出遇未处置 `★` 告警返回 `OVERRIDE_CONFIRMATION_REQUIRED`（退出码 `3`）；必须先由自然人确认，禁止模型自行确认。
+- 原件只读：不得修改 `01_originals/`；`--out` 只写本地目标路径，不覆盖原件或输入文件。
+- 零密钥原则：stdout/stderr/日志不会回显密码或令牌；不要把 `--token-file` 内容打印出来。设置中心只允许受控白名单键；凭据写入走 Web 设置中心，不在 CLI 明文传。
+- 模型槽位由设置中心统一配置，不在 Skill 写死模型名；`verify` 与 `audit-rubric` 的确定性裁判绝不调用 LLM。
+
+## 5. 五模块 Skill 导航
+
+五个模块平级，共用项目、条款、证据、决定和版本；按用户当前目标选择对应模块，不强行串行。
+
+| 模块 | 覆盖能力 | Skill |
+|---|---|---|
+| A 招标拆解与澄清 | 接件识别、拆标、审阅纠正、范围确认、外部查证对照、补遗 | `gaw-module-a-tender` |
+| B 厂商、选型与原厂备料 | 九维查漏、三方对照、材料批次、换厂与函件边界 | `gaw-module-b-vendors` |
+| C 偏离表与点对点应答 | 四项确认、红黑底稿、最小改字、点对点原章照录 | `gaw-module-c-deviation` |
+| D 分章撰写与证明材料 | 大纲分章、模板事实分离、无框合册、红框举证、局部修订 | `gaw-module-d-drafting` |
+| E 投标体检与独立复审 | 定向审查、交标取证、清上下文复审与六态处置 | `gaw-module-e-review` |
+
+- 可选 MCP 入口：`gaw-mcp`（详见对应 Skill；工具集合以现场 `list_tools` 发现为准，不替代 CLI 审计）。
+
+## 6. 通用接入与项目命令示例
+
+```bash
+tw --json auth login-session --username "$USER"
+tw --json auth status
+tw --json project create "项目名" --project-id PRJ-X --lot LOT-01
+tw --json project show -p PRJ-X -l LOT-01
+tw --json project dashboard --limit 20
+tw --json lot create -p PRJ-X --lot-id LOT-02 --name "标包二"
+tw --json lot list -p PRJ-X
+tw --json source register --project PRJ-X --lot LOT-01 --path 01_originals/LOT-01/招标文件.docx --doc-id DOC-1 --source-key rfp --operation-key REG-1
+tw --json workbench get --project PRJ-X --lot LOT-01
+```
+
+## 7. 兼容与退役
+
+- 旧命令兼容仅保留真实存在的 `source`、`task`、`check` 三组；`check` 是 Phase-1 阻断检查（有阻断时退出码 `6`），不等于历史 CP5 放行，也不替代五模块门禁。
+- 清上下文复审统一用 `tw --root ./projects --json review fresh-check -p PRJ-X -l LOT-01 --scope chapter --module M-1 --max-rounds 2`；已退役入口与旧七步剧本不再提供可执行路径。
+- 目录接件识别（`tender intake`）、条款纠正（`tender patch`）、外部查证（`tender compare-external`）、四项确认（`deviation confirm`，仅 `--root`）、无框合册（`draft pdf-book`）、红框举证（`draft tech-proof`）与结构化差异（`review diff`）均有正式 CLI；禁止用不存在的命令或临时脚本冒充。
+- 故障自查：退出码 `2` 先刷新 `show`/`status` 拿最新 revision；退出码 `3` 转人类会话或请自然人审批；退出码 `4` 检查 `--server`/模型槽位/网络并带 `task_id` 续查；退出码 `5`/`6` 先查告警、`anomalies` 与 `next_actions`。
+- 兼容与已安装工件：`gaw` 与 `tw` 共用同一命令树、退出码与 JSON 信封；环境变量 `GAW_*` 与 Skill 目录 `gaw-*` 名称保持不变。

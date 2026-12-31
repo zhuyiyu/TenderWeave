@@ -1,0 +1,19 @@
+manifest_schema_version: "2.0"
+pack_id: general
+version: "1.0.0"
+display_name: "日常自由通用助手模式"
+mode: free
+description: "处理日常问答、通用文本整理与轻量结构化清单，不挂载任何投标项目台账或投标工作流规则。"
+isolate_from_project_ledgers: true
+allow_skill_shell_exec: false
+runtime_id: general
+capabilities:
+  - skills
+  - general
+allowed_tools:
+  - load_skill
+  - read_user_workspace_file
+  - write_scratch_note
+ui_columns: []
+export_profiles: []
+stages: []

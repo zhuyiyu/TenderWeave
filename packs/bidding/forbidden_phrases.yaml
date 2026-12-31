@@ -1,0 +1,183 @@
+# 违禁空泛承诺词与占位符词库
+# 规则 DET-008 与 DET-017 使用；每项为 Python 正则，按不区分大小写扫描文本。
+# 允许在本文件扩展，但不得删除默认词条（保持 Phase 1 EC-05 100% 向后兼容）。
+
+phrases:
+  - pattern: "待补充"
+    label: "待补充"
+  - pattern: "待定"
+    label: "待定"
+  - pattern: "\\bTBD\\b"
+    label: "TBD"
+  - pattern: "\\bTODO\\b"
+    label: "TODO"
+  - pattern: "XXX"
+    label: "XXX"
+  - pattern: "我方将"
+    label: "我方将"
+  - pattern: "原则上"
+    label: "原则上"
+  - pattern: "尽量"
+    label: "尽量"
+  - pattern: "视情况"
+    label: "视情况"
+  - pattern: "另行商议"
+    label: "另行商议"
+  - pattern: "参考历史项目"
+    label: "参考历史项目"
+  - pattern: '(?<![\u4e00-\u9fff])略(?![\u4e00-\u9fff])|（略）|\(略\)'
+    label: "略"
+
+# R1 + R2 全局阻断极限绝对词
+extreme_claims:
+  - pattern: "零事故"
+    label: "零事故"
+  - pattern: "零故障"
+    label: "零故障"
+  - pattern: "零误码"
+    label: "零误码"
+  - pattern: "零闪断"
+    label: "零闪断"
+  - pattern: "杜绝"
+    label: "杜绝"
+  - pattern: "万无一失"
+    label: "万无一失"
+
+# R1 (technical_prose) 额外阻断空头/将来时承诺与时态污染
+technical_prose_forbidden:
+  - pattern: "我方承诺"
+    label: "我方承诺"
+  - pattern: "我们将"
+    label: "我们将"
+  - pattern: "保证按期"
+    label: "保证按期"
+  - pattern: "保证交付"
+    label: "保证交付"
+
+# 时态污染（R1 为阻断，R2 为 TENSE_POLLUTION 审校提示而非否定承诺误报）
+tense_pollution:
+  - pattern: "将不少于"
+    label: "将不少于"
+  - pattern: "将不低于"
+    label: "将不低于"
+  - pattern: "将不小于"
+    label: "将不小于"
+  - pattern: "将不超过"
+    label: "将不超过"
+
+# R2 (bidder_response) 额外阻断招标人命令口吻残留与将来时主语
+bidder_response_forbidden:
+  - pattern: "我们将"
+    label: "我们将"
+  - pattern: "我方须"
+    label: "我方须"
+  - pattern: "我方必须"
+    label: "我方必须"
+  - pattern: "我方应具备"
+    label: "我方应具备"
+  - pattern: "投标人须"
+    label: "投标人须"
+  - pattern: "中标人应"
+    label: "中标人应"
+  - pattern: "投标单位须"
+    label: "投标单位须"
+
+# 招标合同与技术固定名词白名单（在扫描承诺词前掩码，防止误杀）
+contract_term_whitelist:
+  - "质量保证期"
+  - "质量保证条款"
+  - "履约保证金"
+  - "质保保证金"
+  - "原厂维保证明"
+  - "安全保障"
+
+# 非数词中文数字固定词白名单（DET-017 中文数字审校防误报）
+chinese_numeral_whitelist:
+  - "统一"
+  - "同一"
+  - "一般"
+  - "一旦"
+  - "进一步"
+  - "第三方"
+  - "第一时间"
+  - "一次验收"
+  - "一次性"
+  - "一致性"
+  - "一体化"
+  - "唯一"
+  - "三化六防"
+  - "零侵入"
+  - "零漏报"
+  - "零信任"
+  - "五元组"
+  - "千兆"
+  - "万兆"
+  - "百兆"
+  - "十兆"
+  - "二次开发"
+  - "三权分立"
+  - "第一责任人"
+  - "万条"
+  - "万元"
+  - "万台"
+  - "第一人称"
+  - "一律"
+  - "一定"
+  - "一方面"
+  - "第一次"
+  - "万一"
+  - "第一年"
+  - "二合一"
+  - "三维"
+  - "三层架构"
+  - "三级等保"
+  - "双活"
+  - "双机"
+  - "双电源"
+  - "双链路"
+  - "双因子"
+  - "两地三中心"
+  - "四层"
+  - "七层"
+
+# ---------------------------------------------------------------------------
+# Phase 2b deterministic style rules (rules_version: phase2b-det-v1)
+# DET-019..DET-025 declarations; append-only, never rewrite Phase 1/2a entries.
+# ---------------------------------------------------------------------------
+rules_version: "phase2b-det-v1"
+
+phase2b_forbidden_terms:
+  - pattern: "国产化替代"
+    label: "国产化替代"
+  - pattern: "国产替代化"
+    label: "国产替代化"
+
+checklist_forbidden_meta_labels:
+  - pattern: "【编标实务建议】"
+    label: "【编标实务建议】"
+  - pattern: "【评分标准】"
+    label: "【评分标准】"
+  - pattern: "【说明】"
+    label: "【说明】"
+  - pattern: "【提示】"
+    label: "【提示】"
+  - pattern: "【AI"
+    label: "【AI"
+  - pattern: "AI建议"
+    label: "AI建议"
+  - pattern: "建议如下"
+    label: "建议如下"
+  - pattern: "温馨提示"
+    label: "温馨提示"
+  - pattern: "友情提示"
+    label: "友情提示"
+  - pattern: "以下为"
+    label: "以下为"
+
+schedule_expression_whitelist:
+  - "N+1"
+  - "1+1"
+  - "2+1"
+  - "M+N"
+  - "A+B"
+  - "C++"

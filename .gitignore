@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local runtime & workspaces
+projects/
+workspaces/
+reports/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.settings/
+.env
+.env.*
+*.pem
+*.key
+cli-sessions.json
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
