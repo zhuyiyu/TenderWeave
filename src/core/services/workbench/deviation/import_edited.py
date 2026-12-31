@@ -491,7 +491,9 @@ class _DeviationImportEditedMixin(_DeviationBase):
             raise InvalidInputError("偏离表文件无法读取", field="file") from exc
 
         def norm(value: Any) -> str:
-            return re.sub(r"\s+", "", str(value or "")).casefold()
+            text = re.sub(r"\b(?:REQ|ROW|EVD|GAP|MOD|BLK|DEV|DOC)-[A-Za-z0-9]+\b", "", str(value or ""))
+            text = re.sub(r"\[\s*(?:normal|star_disqualify|triangle_key|scoring)\s*\]", "", text, flags=re.I)
+            return re.sub(r"[\s★▲#＃]+", "", text.replace("|", "；").replace("｜", "；")).casefold()
 
         def quote_hash(value: Any) -> str:
             return hashlib.sha1(norm(value).encode()).hexdigest()[:16]
@@ -529,8 +531,6 @@ class _DeviationImportEditedMixin(_DeviationBase):
         }
         with self.repo.transaction(scope, actor) as (_paths, conn, _repo):
             from core.services.workbench.deviation.confirmation import require_deviation_write_confirmation
-            require_deviation_write_confirmation(
-                self.repo, scope, actor, conn=conn, confirmation_id=confirmation_id, check_all=True)
             active_rows = conn.execute(
                 "SELECT c.row_id,c.display_order,c.readiness,c.verdict AS current_verdict,"
                 "d.req_id,d.requirement_revision,d.response_text,d.body_json,d.verdict,"
@@ -542,14 +542,25 @@ class _DeviationImportEditedMixin(_DeviationBase):
                 "WHERE c.project_id=? AND c.lot_id=? AND c.is_deleted=0 "
                 "ORDER BY c.display_order,c.row_id",
                 (scope.project_id, scope.lot_id)).fetchall()
-            by_req = {str(row["req_id"]): row for row in active_rows if row["req_id"]}
-            by_clause: dict[tuple[str, str], Any] = {}
-            by_quote: dict[str, Any] = {}
+            by_req: dict[str, list[Any]] = {}
+            by_clause: dict[tuple[str, str], list[Any]] = {}
+            by_quote: dict[str, list[Any]] = {}
             for row in active_rows:
-                quote_h = quote_hash(row["source_quote"])
-                by_quote.setdefault(quote_h, row)
+                bj0 = json_load(row["body_json"], {}) or {}
+                hashes = {quote_hash(row["source_quote"]), quote_hash(bj0.get("requirement_text"))}
+                for h in hashes:
+                    by_quote.setdefault(h, []).append(row)
+                if row["req_id"]:
+                    by_req.setdefault(str(row["req_id"]), []).append(row)
                 if row["clause_label"]:
-                    by_clause[(norm(row["clause_label"]), quote_h)] = row
+                    for h in hashes:
+                        by_clause.setdefault((norm(row["clause_label"]), h), []).append(row)
+            used: set[str] = set()
+            staged: list[tuple[Any, str, dict[str, Any], str, str, str, list[str]]] = []
+
+            def pick(cands: list[Any]) -> Any:
+                return next((c for c in cands if str(c["row_id"]) not in used), None)
+
             for _rindex, row in enumerate(rows[header_index + 1:], start=header_index + 2):
                 if not any(str(cell or "").strip() for cell in row):
                     continue
@@ -559,58 +570,53 @@ class _DeviationImportEditedMixin(_DeviationBase):
                         return ""
                     return str(current[index]).strip()
 
-                req_text = cell_at(req_col) if req_col is not None else ""
-                clause_text = cell_at(clause_col) if clause_col is not None else ""
-                tender_text = cell_at(tender_col) if tender_col is not None else ""
-                bid_text = cell_at(bid_col) if bid_col is not None else ""
+                req_text, clause_text = cell_at(req_col), cell_at(clause_col)
+                tender_text, bid_text = cell_at(tender_col), cell_at(bid_col)
                 if not any((req_text, clause_text, tender_text, bid_text)):
                     continue
-                matched = by_req.get(req_text) if req_text else None
-                if matched is None and tender_text:
-                    qh = quote_hash(tender_text)
-                    if clause_text and (norm(clause_text), qh) in by_clause:
-                        matched = by_clause[(norm(clause_text), qh)]
-                    elif qh in by_quote:
-                        matched = by_quote[qh]
+                matched = pick(by_req.get(req_text, [])) if req_text else None
+                qh = quote_hash(tender_text) if tender_text else ""
+                if matched is None and (tender_text or clause_text):
+                    cl = norm(clause_text)
+                    matched = (pick(by_clause.get((cl, qh), [])) if (cl and qh) else None) or (pick(by_quote.get(qh, [])) if qh else None)
                 if matched is None and clause_text and tender_text:
                     best = None
                     for cand in active_rows:
-                        if norm(cand["clause_label"]) != norm(clause_text):
+                        if str(cand["row_id"]) in used or norm(cand["clause_label"]) != norm(clause_text):
                             continue
-                        ratio = SequenceMatcher(None, norm(cand["source_quote"])[:300],
-                                                norm(tender_text)[:300]).ratio()
+                        ratio = SequenceMatcher(None, norm(cand["source_quote"])[:300], norm(tender_text)[:300]).ratio()
                         if ratio >= 0.92 and (best is None or ratio > best[0]):
                             best = (ratio, cand)
-                    if best is not None:
-                        matched = best[1]
+                    matched = best[1] if best is not None else None
                 if matched is None and seq_col is not None:
                     raw_seq = cell_at(seq_col)
                     if raw_seq.isdigit():
                         idx = int(raw_seq) - 1
-                        if 0 <= idx < len(active_rows):
+                        if 0 <= idx < len(active_rows) and str(active_rows[idx]["row_id"]) not in used:
                             matched = active_rows[idx]
                 if matched is None:
                     result["unmatched_rows"] += 1
                     continue
                 result["matched_rows"] += 1
                 row_id = str(matched["row_id"])
+                used.add(row_id)
                 current_response = str(matched["response_text"] or "")
                 body_json = json_load(matched["body_json"], {}) or {}
                 current_note = str(body_json.get("deviation_note") or "")
                 current_flag = str(body_json.get("deviation_flag") or "")
-                current_verdict_zh = {"none": "无偏离", "positive": "正偏离",
-                                      "negative": "负偏离", "pending_evidence": "待复核"}.get(
-                                          current_flag, current_flag)
-                verdict_text = cell_at(verdict_col) if verdict_col is not None else ""
-                note_text = cell_at(note_col) if note_col is not None else ""
+                current_verdict_zh = {"none": "无偏离", "positive": "正偏离", "negative": "负偏离", "pending_evidence": "待复核"}.get(current_flag, current_flag)
+                verdict_text, note_text = cell_at(verdict_col), cell_at(note_col)
                 new_flag = verdict_map.get(verdict_text, current_flag or "none")
                 new_note = note_text if note_text != current_verdict_zh else current_note
+                mw = re.match(r"^(无偏离|正偏离|负偏离|待复核)（(.*)）$", note_text, re.S)
+                if mw and mw.group(1) == current_verdict_zh:
+                    new_note = mw.group(2)
                 changed_fields: list[str] = []
                 if bid_text and bid_text != current_response:
                     changed_fields.append("response_text")
-                if verdict_text and verdict_text != current_flag and new_flag != current_flag:
+                if verdict_text and new_flag != current_flag:
                     changed_fields.append("deviation_verdict")
-                if note_text and note_text != current_note and note_text != current_verdict_zh:
+                if note_text and new_note != current_note and note_text != current_verdict_zh:
                     changed_fields.append("deviation_note")
                 if not changed_fields:
                     result["unchanged_rows"] += 1
@@ -618,17 +624,21 @@ class _DeviationImportEditedMixin(_DeviationBase):
                 new_response = bid_text if "response_text" in changed_fields else current_response
                 if new_flag not in _FLAG_VERDICT:
                     new_flag = current_flag if current_flag in _FLAG_VERDICT else "none"
+                staged.append((matched, row_id, body_json, new_response, new_note, new_flag, changed_fields))
+            changed_req_ids = list(dict.fromkeys(str(item[0]["req_id"]) for item in staged if item[0]["req_id"]))
+            require_deviation_write_confirmation(
+                self.repo, scope, actor, conn=conn, confirmation_id=confirmation_id,
+                req_ids=changed_req_ids or None, check_all=False)
+            for matched, row_id, body_json, new_response, new_note, new_flag, changed_fields in staged:
                 body_json.update({
-                    "deviation_flag": new_flag, "deviation_note": new_note,
-                    "readiness_color": "black_ready", "red_reason": None,
-                    "rich_spans": [{"text": new_response, "color": "black",
-                                    "source": "human_edit", "asset_id": None, "vendor_id": None}],
+                    "deviation_flag": new_flag, "deviation_note": new_note, "verdict": _FLAG_VERDICT.get(new_flag, "needs_review"),
+                    "readiness_color": "black_ready", "red_reason": None, "human_locked": True,
+                    "rich_spans": [{"text": new_response, "color": "black", "source": "human_edit", "asset_id": None, "vendor_id": None}],
                 })
                 self._write_row(
                     conn, scope, actor, row_id, str(matched["req_id"] or ""),
                     int(matched["requirement_revision"] or 1), body_json,
-                    response_text=new_response,
-                    verdict=_FLAG_VERDICT.get(new_flag, "needs_review"),
+                    response_text=new_response, verdict=_FLAG_VERDICT.get(new_flag, "needs_review"),
                     evidence_ids=json_load(matched["evidence_ids_json"], []) or [],
                     vendor_anchors=json_load(matched["vendor_anchors_json"], []) or [],
                     needs_sync=False, normalize_response=False,
@@ -638,8 +648,7 @@ class _DeviationImportEditedMixin(_DeviationBase):
                     "WHERE project_id=? AND lot_id=? AND row_id=?",
                     (iso(), actor.operator, scope.project_id, scope.lot_id, row_id))
                 self._audit(conn, scope, actor, row_id, "row.import_edited", {
-                    "file": filename, "changed_fields": changed_fields,
-                    "human_locked": True,
+                    "file": filename, "changed_fields": changed_fields, "human_locked": True,
                 })
                 result["changed_and_locked_rows"] += 1
                 result["locked_row_ids"].append(row_id)

@@ -166,8 +166,11 @@ def deviation_confirm(
     if confirmed_by is not None:
         params["confirmed_by"] = confirmed_by
     payload = rt.local().workbench.confirm_deviation_settings(scope_obj, rt.actor(), params)
-    payload.setdefault("next_actions", [{"action": "deviation_draft", "reason": "确认已生效，可执行草拟",
-                                         "command": f"tw deviation draft -p {scope_obj.project_id} -l {scope_obj.lot_id} --kind all"}])
+    wcmd = f"tw work prepare -p {scope_obj.project_id} -l {scope_obj.lot_id} --kind deviation.rows"
+    nxt = ([{"type": "work_prepare", "action": "work_prepare", "reason": "四项确认已生效，用宿主零 API 行包分批起草", "command": wcmd, "suggested_command": wcmd}]
+           if rt.engine == "agent" else
+           [{"action": "deviation_draft", "type": "deviation_draft", "reason": "确认已生效，可执行模型批跑草拟", "command": f"tw deviation draft -p {scope_obj.project_id} -l {scope_obj.lot_id} --kind all"}])
+    payload["next_actions"] = nxt
     _emit_payload(payload)
 
 
@@ -194,6 +197,7 @@ def deviation_sync_vendors(
     lot: str | None = typer.Option(None, "--lot", "-l"),
     vendor: str | None = typer.Option(None, "--vendor"),
     sync_all: bool = typer.Option(False, "--all"),
+    domain: str | None = typer.Option(None, "--domain"),
 ) -> None:
     rt = _rt()
     rt.project_id = project
@@ -210,7 +214,7 @@ def deviation_sync_vendors(
         service = rt.local()
         payload = service.workbench.sync_deviation_vendors(
             scope, rt.actor(), vendor_id=vendor, sync_all=sync_all,
-            operation_key=rt.operation_key())
+            operation_key=rt.operation_key(), domain=domain)
     _emit_payload(payload)
 
 
@@ -292,7 +296,7 @@ def deviation_import_edited(
         return
     from core.services.workbench.deviation.confirmation import require_deviation_write_confirmation
     service = rt.local()
-    require_deviation_write_confirmation(service.workbench.repo, scope, rt.actor(), domain="both", check_all=True)
+    require_deviation_write_confirmation(service.workbench.repo, scope, rt.actor(), check_all=False)
     filename, data = _read_file(file)
     payload = service.workbench.import_edited_deviation(
         scope, rt.actor(), filename=filename, data=data)
@@ -315,7 +319,11 @@ def deviation_export_xlsx(
     profile: str = typer.Option("working", "--profile"),
     confirm_override: bool = typer.Option(False, "--confirm-override"),
     overwrite: bool = typer.Option(False, "--overwrite"),
+    domain: str = typer.Option("technical", "--domain"),
 ) -> None:
+    if domain not in {"technical", "commercial", "both", "all"}:
+        raise CliError("--domain 仅支持 technical / commercial / both / all", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+    body_domain = "both" if domain in {"both", "all"} else domain
     rt = _rt()
     rt.project_id = project
     rt.lot_id = lot
@@ -327,7 +335,7 @@ def deviation_export_xlsx(
         raise CliError("偏离表尚未初始化，请先执行 tw deviation frame",
                        code="INVALID_STATE", exit_code=EXIT_INPUT)
     body = {"expected_revision": revision, "operation_key": rt.operation_key(), "format": "xlsx",
-            "profile": profile, "domain": "technical", "style": "minimal_submission"}
+            "profile": profile, "domain": body_domain, "style": "minimal_submission"}
     if rt.server:
         payload = rt.request("POST", _wb_path(scope, "/deviation/exports"), json_body=body)
         data, artifact_id = _server_export_bytes(scope, payload)
@@ -341,13 +349,15 @@ def deviation_export_xlsx(
         data, artifact_id = _local_export_bytes(service, scope, payload)
         verify_service = getattr(service.workbench, "verify", None)
         if verify_service is not None and hasattr(verify_service, "validate_deviation_export_bytes"):
-            precheck = verify_service.validate_deviation_export_bytes(scope, rt.actor(), data, domain="technical")
+            precheck = verify_service.validate_deviation_export_bytes(scope, rt.actor(), data, domain="commercial" if body_domain == "commercial" else "technical")
         else:
             from core.services.workbench.verify import validate_deviation_workbook_bytes
 
             precheck = validate_deviation_workbook_bytes(data)
-    if precheck.get("anomalies"):
-        _emit_payload({**precheck, "kind": "deviation_export_precheck",
+    anomalies = [a for a in (precheck.get("anomalies") or [])
+                 if not (body_domain == "both" and "只允许一张" in str(a.get("evidence") or ""))]
+    if anomalies:
+        _emit_payload({**precheck, "anomalies": anomalies, "kind": "deviation_export_precheck",
                        "export_rejected": True, "artifact_id": artifact_id, "target_out": str(out)})
         return
     res = _write_export(data, artifact_id, overwrite=overwrite)

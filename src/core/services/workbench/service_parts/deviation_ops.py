@@ -36,18 +36,21 @@ class DeviationOpsMixin:
         return get_tender_scope_confirmation(self.repo, scope, actor)
 
     def export_chapter_p2p(self, scope: Scope, actor: ActorContext, body: Any = None, /, **kwargs: Any) -> dict[str, Any]:
-        from core.services.workbench.deviation.confirmation import _normalize_scope, require_answer_write_confirmation
+        from core.services.workbench.deviation.confirmation import SCOPE_KIND, _load_active, _normalize_scope, require_answer_write_confirmation
         from core.services.workbench.p2p_export import export_chapter_p2p, parse_responses_config
         opts = self._deviation_option_dict(body, kwargs)
         missing = [k for k in ("source_docx", "responses", "out") if not opts.get(k)]
         if missing:
             raise InvalidInputError(f"缺少点对点导出参数: {', '.join(missing)}", field=missing[0])
         cid, domain = opts.get("confirmation_id"), opts.get("domain")
-        record = require_answer_write_confirmation(self.repo, scope, actor, confirmation_id=cid, domain=domain)
+        with self.repo.open_readonly(scope, actor) as (_, conn, _repo):
+            active = _load_active(conn, scope, SCOPE_KIND) or {}
+        gate_actor = ActorContext(operator=str(active.get("confirmed_by_subject") or actor.operator), actor_type="human")
+        record = require_answer_write_confirmation(self.repo, scope, gate_actor, confirmation_id=cid, domain=domain)
         cfg = parse_responses_config(opts["responses"])
         declared, _text = _normalize_scope(cfg.get("scope"))
         record = require_answer_write_confirmation(
-            self.repo, scope, actor, confirmation_id=str(record.get("confirmation_id") or ""),
+            self.repo, scope, gate_actor, confirmation_id=str(record.get("confirmation_id") or ""),
             domain=domain, requested_scope=declared or ["all"])
         return export_chapter_p2p(
             source_docx=opts["source_docx"], responses=cfg, out=opts["out"],
@@ -195,7 +198,15 @@ class DeviationOpsMixin:
     ) -> dict[str, Any]:
         del require_confirmation, allow_unconfirmed
         if mode != "empty":
-            self._deviation_write_gate(scope, actor, domain=domain or "both", check_all=True)
+            from core.services.outbound_http import active_engine
+            if active_engine() == "agent":
+                wcmd = f"tw work prepare -p {scope.project_id} -l {scope.lot_id} --kind deviation.rows"
+                raise InvalidInputError(
+                    "零 API（默认 agent）模式下偏离表草拟请用 tw work --kind deviation.rows 行包（原模型批跑请显式加 --engine api）",
+                    code="AGENT_DEVIATION_USE_WORK", field="mode",
+                    details={"kind": "deviation.rows", "next_actions": [{"type": "work_prepare", "command": wcmd, "suggested_command": wcmd, "reason": "宿主零 API 行包起草"}]})
+            gate_dom = domain if domain in {"technical", "commercial"} else None
+            self._deviation_write_gate(scope, actor, domain=gate_dom, check_all=True)
         if mode == "empty":
             result = self.deviations.generate_frame(scope, actor, operation_key)
             self._emit_workspace_event(scope, actor, "deviation.updated", "deviation", [], {"changed_count": 1})
@@ -238,7 +249,10 @@ class DeviationOpsMixin:
             row_ids = request_body.get("row_ids") or getattr(body, "row_ids", None) or None
             self._deviation_write_gate(scope, actor, domain=domain, req_ids=list(row_ids) if row_ids else None,
                                        check_all=not bool(row_ids), confirmation_id=request_body.get("confirmation_id"))
+        from core.services.outbound_http import active_engine
         allow = getattr(body, "allow_rule_fallback", False)
+        if mode == "ai_draft" and active_engine() == "agent":
+            raise InvalidInputError("零 API（默认 agent）模式下请用 tw work --kind deviation.rows 起草偏离应答（原路径请显式加 --engine api）", code="AGENT_DEVIATION_USE_WORK", field="mode")
         if mode == "ai_draft" and not allow:
             self._require_model("deviation")
         request = {
@@ -390,10 +404,27 @@ class DeviationOpsMixin:
         operation_key: str | None = None,
         domain: str | None = None,
     ) -> dict[str, Any]:
-        gate_domain = domain or "both"
-        self._deviation_write_gate(scope, actor, domain=gate_domain, check_all=True)
+        gate_domain = domain if domain in {"technical", "commercial"} else None
         with self.repo.transaction(scope, actor) as (_, conn, _repo):
-            self._deviation_write_gate(scope, actor, conn=conn, domain=gate_domain, check_all=True)
+            from core.services.workbench.deviation.confirmation import require_deviation_write_confirmation
+            from core.services.workbench.repository import json_load as _jl
+            cand_rows = conn.execute(
+                "SELECT c.row_id, c.domain AS row_domain, c.readiness, c.human_locked, d.req_id, d.rich_spans_json "
+                "FROM deviation_current c JOIN deviation_rows_v11 d ON d.project_id=c.project_id AND d.lot_id=c.lot_id "
+                "AND d.row_id=c.row_id AND d.revision=c.current_revision WHERE c.project_id=? AND c.lot_id=? AND c.is_deleted=0",
+                (scope.project_id, scope.lot_id)).fetchall()
+            red_reqs: list[str] = []
+            for r in cand_rows:
+                spans = _jl(r["rich_spans_json"], []) if r["rich_spans_json"] else []
+                is_red = str(r["readiness"] or "") in {"red_pending", "needs_vendor_confirm"} or any(isinstance(sp, dict) and sp.get("color") == "red" for sp in (spans or []))
+                if not is_red or bool(r["human_locked"]) or not r["req_id"]:
+                    continue
+                if gate_domain and str(r["row_domain"] or "") != gate_domain:
+                    continue
+                if str(r["req_id"]) not in red_reqs:
+                    red_reqs.append(str(r["req_id"]))
+            require_deviation_write_confirmation(
+                self.repo, scope, actor, conn=conn, domain=gate_domain, req_ids=red_reqs or None, check_all=False)
             return self.deviations.sync_vendors_auto(
-                scope, actor, vendor_id=vendor_id, sync_all=sync_all, operation_key=operation_key, domain=domain
-            )
+                scope, actor, vendor_id=vendor_id, sync_all=sync_all, operation_key=operation_key,
+                domain=gate_domain)

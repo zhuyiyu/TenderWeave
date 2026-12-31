@@ -560,3 +560,67 @@ class _DeviationDraftMixin(_DeviationBase):
             rollback_transaction(conn)
             raise
         return len(updated_ids), row_failures
+
+
+    def _finalize_agent_row(self, response: str, flag: str, *, has_evidence: bool, caliber: str, red_reason: str | None = None) -> tuple[str, str, str, str | None]:
+        """Terminal draft cleanup reused from risk helpers; missing evidence stays red (never dressed as actual)."""
+        cleaned = _clean_draft_response(response)
+        if len(cleaned) < 4:
+            raise InvalidInputError("偏离应答过短或清洗后为空（不能为纯判定词/占位词）", code="DRAFT_EMPTY", field="response")
+        if any(w in cleaned for w in ("我方将", "我们将", "将不少于", "将不低于", "我方承诺")):
+            raise InvalidInputError("偏离应答包含禁止的承诺口吻（我方将/我们将等）", code="DRAFT_BANNED_PHRASE", field="response")
+        if flag in {"none", "positive"} and has_evidence and caliber in {"actual_fill", "zero_deviation_draft"}:
+            return cleaned, flag, "black_ready", None
+        if flag == "negative":
+            return cleaned, "negative", "red_pending", red_reason or "负偏离或数值/型号冲突，单列待人工确认"
+        rsn = red_reason or ("无偏离底稿尚缺原厂实证，未认定为本次实配" if flag in {"none", "positive"} and caliber == "zero_deviation_draft" else "缺可复核证据，标红待核")
+        return cleaned, "pending_evidence", "red_pending", rsn
+
+    def publish_agent_rows_tx(self, conn: Any, scope: Scope, actor: ActorContext, updates: list[dict[str, Any]], *, confirmation_id: str | None, domain: str | None, expected_baseline: int, row_snapshots: dict[str, dict[str, Any]], operation_key: str) -> dict[str, Any]:
+        """Short-transaction publish on caller's tx: req_id -> exact row_id, human_locked preserved, optimistic row revisions."""
+        from core.services.workbench.deviation.confirmation import DEVIATION_KIND, _load_active, require_deviation_write_confirmation
+        state = self.repo.state(conn, scope)
+        write_rids = list(dict.fromkeys(str(u["req_id"]) for u in updates if u.get("write", True) and u.get("req_id")))
+        active_rec = _load_active(conn, scope, DEVIATION_KIND) or {}
+        gate_actor = ActorContext(operator=str(active_rec.get("confirmed_by_subject") or actor.operator), actor_type="human")
+        require_deviation_write_confirmation(self.repo, scope, gate_actor, conn=conn, confirmation_id=confirmation_id, domain=domain, req_ids=write_rids or None, check_all=False)
+        if int(state["baseline_revision"]) != int(expected_baseline):
+            raise StaleRevisionError("招标基线在偏离任务运行期间已更新，拒绝发布过期行包", details={"expected_baseline": expected_baseline, "current_baseline": int(state["baseline_revision"])})
+        written, created_ids, locked_suggestions = [], [], []
+        for u in updates:
+            if not u.get("write", True):
+                continue
+            row_id, req_id = u.get("row_id"), str(u["req_id"])
+            req_row = conn.execute("SELECT * FROM v11_requirements WHERE project_id=? AND lot_id=? AND req_id=? AND is_current=1", (scope.project_id, scope.lot_id, req_id)).fetchone()
+            if req_row is None or int(req_row["revision"]) != int(u["requirement_revision"]):
+                raise StaleRevisionError("条款版本已变更或撤销，拒绝发布偏离候选", details={"req_id": req_id})
+            req_rev, domain_r, quote = int(req_row["revision"]), str(req_row["requirement_domain"] or "technical"), str(req_row["source_quote"] or "")
+            response, flag_value, readiness, red_reason = self._finalize_agent_row(u["response"], u["proposed_flag"], has_evidence=bool(u.get("evidence_ids")), caliber=str(u.get("caliber") or "zero_deviation_draft"), red_reason=u.get("red_reason"))
+            note = re.sub(r"\b(?:REQ|ROW|EVD|GAP|MOD|BLK)-[A-Za-z0-9]+\b", "", _clean_draft_response(str(u.get("gap") or u.get("reason") or ""))[:300]) if readiness != "black_ready" else ""
+            spans = [{"text": response, "color": "black" if readiness == "black_ready" else "red", "source": "agent_verified" if readiness == "black_ready" else "agent_unverified"}]
+            vspecs = {f"v{i}": str(v) for i, v in enumerate(u.get("verified_values") or []) if str(v).strip()}
+            cur = conn.execute("SELECT c.current_revision, c.human_locked, d.body_json, d.req_id FROM deviation_current c JOIN deviation_rows_v11 d ON d.project_id=c.project_id AND d.lot_id=c.lot_id AND d.row_id=c.row_id AND d.revision=c.current_revision WHERE c.project_id=? AND c.lot_id=? AND c.row_id=?", (scope.project_id, scope.lot_id, row_id)).fetchone() if row_id else None
+            if row_id is not None and cur is None:
+                raise StaleRevisionError("目标偏离行已不存在", details={"row_id": row_id})
+            if cur is not None and (bool(cur["human_locked"]) or bool(json_load(cur["body_json"], {}).get("human_locked"))):
+                locked_suggestions.append({"target": u["target"], "row_id": row_id, "req_id": req_id, "proposed_flag": u["proposed_flag"], "proposed_response": response, "evidence_ids": list(u.get("evidence_ids") or []), "gap": u.get("gap") or "", "suggestion_only": True, "reason": "human_locked"})
+                continue
+            if row_id is not None:
+                if str(cur["req_id"] or "") != req_id or int(cur["current_revision"]) != int(u["row_revision"]) or int(cur["current_revision"]) != int((row_snapshots.get(u["target"]) or {}).get("row_rev", u["row_revision"])):
+                    raise StaleRevisionError("偏离行版本或归属在运行期间已变更，拒绝覆盖", details={"row_id": row_id, "snapshot_revision": u["row_revision"], "current_revision": int(cur["current_revision"])})
+                body = json_load(cur["body_json"], {})
+            else:
+                dup = conn.execute("SELECT 1 FROM deviation_current c JOIN deviation_rows_v11 d ON d.project_id=c.project_id AND d.lot_id=c.lot_id AND d.row_id=c.row_id AND d.revision=c.current_revision WHERE c.project_id=? AND c.lot_id=? AND c.is_deleted=0 AND d.req_id=? LIMIT 1", (scope.project_id, scope.lot_id, req_id)).fetchone()
+                if dup is not None:
+                    raise StaleRevisionError("该条款已存在偏离行（运行期间新增），拒绝重复建行", details={"req_id": req_id})
+                row_id, rb = new_id("ROW"), json_load(req_row["body_json"], {}) or {}
+                owner_r = conn.execute("SELECT owner FROM vendor_assignments_v11 WHERE project_id=? AND lot_id=? AND req_id=?", (scope.project_id, scope.lot_id, req_id)).fetchone()
+                owner_v = owner_r["owner"] if owner_r and owner_r["owner"] in {"vendor", "bidder", "business"} else "bidder"
+                mk = next((m for m in ("★", "▲") if m in quote), None)
+                body = {"section_path": req_row["clause_label"] or "", "requirement_text": quote, "concise_item_name": req_row["title"] or "", "original_marker": mk, "owner": owner_v, "importance_level": req_row["requirement_level"] or "normal", "display_order": self._default_order(conn, scope), "requirement_refs": [{"req_id": req_id, "revision": req_rev}], "product_group": rb.get("product_group") or req_row["title"] or ""}
+                created_ids.append(row_id)
+            body.update({"deviation_flag": flag_value, "readiness_color": readiness, "red_reason": red_reason, "deviation_note": note, "rich_spans": spans, "domain": domain_r, "verified_specs": vspecs, "human_locked": False, "verdict": _FLAG_VERDICT.get(flag_value, "needs_review"), "agent_caliber": u.get("caliber") or "zero_deviation_draft"})
+            hist = self._write_row(conn, scope, actor, row_id, req_id, req_rev, body, response_text=response, verdict=_FLAG_VERDICT.get(flag_value, "needs_review"), evidence_ids=list(u.get("evidence_ids") or []), vendor_anchors=list(u.get("vendor_anchors") or []), needs_sync=False)
+            written.append({"row_id": row_id, "req_id": req_id, "row_revision": int(hist["revision"]), "flag": flag_value, "readiness_color": readiness, "response": response, "evidence_ids": list(u.get("evidence_ids") or []), "gap": u.get("gap") or ""})
+        new_dev_rev = int(self.repo.bump(conn, scope, "deviation_revision")) if written else int(state["deviation_revision"])
+        return {"deviation_revision": new_dev_rev, "updated_count": len(written), "written_rows": written, "created_row_ids": created_ids, "locked_suggestions": locked_suggestions, "operation_key": operation_key}

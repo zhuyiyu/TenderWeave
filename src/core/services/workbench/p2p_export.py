@@ -356,3 +356,64 @@ def export_chapter_p2p(
             "bound": {"project": scope.project_id if scope is not None else None, "lot": scope.lot_id if scope is not None else None,
                       "baseline_revision": None, "scope": scope_payload, "confirmation_id": confirmation_id,
                       "input_hash": None, "artifact_id": None}}
+
+
+def _load_doc_body(source: str | Path | bytes) -> list[Any]:
+    doc = Document(io.BytesIO(bytes(source))) if isinstance(source, (bytes, bytearray)) else Document(str(_safe_path(source, "source_docx", True)))
+    return list(doc.element.body)
+
+
+def inspect_p2p_layout(source: str | Path | bytes) -> dict[str, Any]:
+    """In-memory layout index of body paragraphs and tables for host p2p packet addressing."""
+    selected = _load_doc_body(source)
+    body_paras = [i for i, el in enumerate(selected) if el.tag == W_P]
+    paras, seen_text = [], {}
+    for p_idx, body_idx in enumerate(body_paras):
+        txt, key = _text(selected[body_idx]).strip(), _ws(_text(selected[body_idx]).strip())
+        seen_text[key] = seen_text.get(key, 0) + 1
+        paras.append({"paragraph_index": p_idx, "body_index": body_idx, "text": txt, "occurrence_of_text": seen_text[key], "blank": not bool(txt)})
+    tables, tbl_positions = [], [i for i, el in enumerate(selected) if el.tag == W_TBL]
+    for t_idx, pos in enumerate(tbl_positions):
+        rows = list(selected[pos].findall("./" + W_TR))
+        data_rows = list(range(1, len(rows))) if len(rows) > 1 else ([0] if rows else [])
+        rinfo = [{"row_index": r, "row_label": (_text(rows[r].findall("./" + W_TC)[0]).strip() if rows[r].findall("./" + W_TC) else ""), "text": _text(rows[r])[:200]} for r in data_rows]
+        tables.append({"index": t_idx, "row_count": len(rows), "data_rows": data_rows, "rows": rinfo})
+    return {"paragraphs": paras, "tables": tables, "non_empty_paragraphs": sum(1 for p in paras if not p["blank"])}
+
+
+def plan_p2p_answers(source: str | Path | bytes, responses: Mapping[str, Any], *, table_mode: str | None = None, force_row_by_row: bool = False) -> dict[str, Any]:
+    """Pure pre-export validation and planning reusing _match_paragraphs/_plan_tables (zero file writes)."""
+    selected = _load_doc_body(source)
+    cfg = parse_responses_config(responses)
+    cfg_mode = str(cfg.get("table_mode") or "").strip()
+    if cfg_mode and cfg_mode not in {"row_by_row", "table_end"}:
+        raise InvalidInputError("responses.table_mode 仅支持 row_by_row / table_end", field="table_mode")
+    mode = table_mode or cfg_mode or "row_by_row"
+    if mode not in {"row_by_row", "table_end"}:
+        raise InvalidInputError("table_mode 仅支持 row_by_row / table_end", field="table_mode")
+    f_rbr = bool(force_row_by_row or cfg.get("force_row_by_row"))
+    if f_rbr and mode == "table_end":
+        raise P2PConflictError("招标强制逐行应答与表末汇答方式冲突：已指定强制逐行（force_row_by_row），不能使用表末汇答（table_end）",
+                               details={"table_mode": mode, "force_row_by_row": True, "conflict": "force_row_by_row_vs_table_end"})
+    paragraphs, tables = cfg.get("paragraphs") or [], cfg.get("tables") or []
+    if not isinstance(paragraphs, list) or not isinstance(tables, list):
+        raise InvalidInputError("responses.paragraphs 与 tables 必须为数组", field="responses")
+    _pa, p_unmatched = _match_paragraphs(selected, paragraphs)
+    tplan, tbl_positions, invalid_tokens = _plan_tables(selected, tables, mode), [i for i, el in enumerate(selected) if el.tag == W_TBL], []
+    for spec in tables:
+        if not isinstance(spec, dict) or not isinstance(spec.get("index"), int) or isinstance(spec.get("index"), bool):
+            continue
+        t_idx = int(spec["index"])
+        if t_idx < 0 or t_idx >= len(tbl_positions) or (spec.get("row_coverage") is not None and not isinstance(spec.get("row_coverage"), list)):
+            continue
+        rows = list(selected[tbl_positions[t_idx]].findall("./" + W_TR))
+        data_rows = list(range(1, len(rows))) if len(rows) > 1 else ([0] if rows else [])
+        for tok in list(spec.get("row_coverage") or []) + list(spec.get("rows") or []):
+            ri = _resolve_row(tok, rows, data_rows)
+            if (ri is None or ri not in data_rows) and str(tok).strip():
+                invalid_tokens.append({"type": "row_token", "table_index": t_idx, "token": str(tok)[:80], "reason": "row_token_not_found"})
+    unmatched, uncov, uncov_t = p_unmatched + tplan["unmatched"] + invalid_tokens, tplan["uncovered_rows"], tplan["uncovered_tables"]
+    return {"matched": len(_pa) + tplan["cells_n"] + tplan["aggs"], "matched_paragraphs": len(_pa), "matched_tables": tplan["matched_t"],
+            "unmatched": unmatched, "invalid_row_tokens": invalid_tokens, "uncovered_rows": uncov, "uncovered_tables": uncov_t,
+            "row_mapping": tplan["row_mapping"], "table_end_aggregations": tplan["aggs"], "table_mode": mode, "force_row_by_row": f_rbr,
+            "quality_gate": "warn" if (unmatched or uncov or uncov_t) else "pass"}

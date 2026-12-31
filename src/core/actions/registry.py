@@ -585,6 +585,7 @@ AGENT_LOCAL_CLI_PATHS: frozenset[tuple[str, ...]] = frozenset({
     ("tender", "addendum-show"), ("tender", "addendum-apply"),
     ("deviation", "template-show"), ("deviation", "export-xlsx"), ("deviation", "frame"), ("deviation", "list"),
     ("deviation", "confirm"), ("deviation", "update"),
+    ("deviation", "sync-vendors"), ("deviation", "import-edited"), ("deviation", "verify"), ("draft", "p2p"),
     ("vendors", "audit-batch"), ("vendors", "list"), ("vendors", "reconcile"), ("vendors", "verify-report"),
     ("vendors", "create"), ("vendors", "assign"), ("vendors", "register-return"), ("vendors", "export-pack"),
     ("vendors", "export-tracker"), ("vendors", "verify"),
