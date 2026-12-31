@@ -34,6 +34,7 @@ from typer._click import exceptions as typer_click_exceptions
 from core.errors import ChecksBlockedError, DomainError, ScopeDeniedError, map_os_error
 from core.models import ActorContext, Scope
 from core.services.core import CoreService
+from core.services.outbound_http import EngineConstraint, engine_context
 from core.storage.platform import windows_sqlite
 from interfaces.cli.envelope import (
     EXIT_HUMAN, EXIT_INPUT, EXIT_INTERNAL, EXIT_OK, EXIT_SECURITY, EXIT_UPSTREAM,
@@ -193,6 +194,7 @@ class CliContext:
     project_id: str | None = None
     lot_id: str | None = None
     offline_fixture: bool = False
+    engine: str = "agent"
     session_file: Path | None = None
     _service: CoreService | None = field(default=None, init=False, repr=False)
     _http: httpx.Client | None = field(default=None, init=False, repr=False)
@@ -533,8 +535,9 @@ def build_error_payload(exc: BaseException) -> dict[str, Any]:
     code = getattr(exc, "code", None)
     if isinstance(code, str) and code:
         details = getattr(exc, "details", {}) or {}
+        msg_zh = details.get("message_zh") if isinstance(details, dict) else None
         return _make_error_payload(
-            code=code, message=str(exc) or code,
+            code=code, message=str(msg_zh or str(exc) or code),
             exit_code=exit_code_for_code(
                 code, http_status=getattr(exc, "status", None) or getattr(exc, "http_status", None)
             ),
@@ -666,17 +669,13 @@ def guard_command(func: Callable[..., Any] | None = None, *, dry_run_plan: bool 
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             take_exit_hint()
             try:
-                from interfaces.cli.envelope import dry_run_enabled
-
-                if dry_run_plan and dry_run_enabled():
-                    plan = _build_dry_run_plan(callback, kwargs)
-                    if plan is not None:
-                        emit(plan)
-                        hint = take_exit_hint()
-                        if hint:
-                            raise typer.Exit(hint)
-                        return None
-                result = callback(*args, **kwargs)
+                engine = runtime().engine if runtime().engine in {"agent", "api"} else "agent"
+                cli_path = _current_cli_path()
+                label = ".".join(cli_path) or getattr(callback, "__name__", "cli")
+                with engine_context(EngineConstraint(engine=engine, action=label)):
+                    if engine == "agent":
+                        _guard_agent_mode(cli_path, label)
+                    result = _invoke_guarded(callback, dry_run_plan, args, kwargs)
             except typer.Exit:
                 take_exit_hint()
                 raise
@@ -693,6 +692,47 @@ def guard_command(func: Callable[..., Any] | None = None, *, dry_run_plan: bool 
         return wrapper
 
     return decorate(func) if func is not None else decorate
+
+
+def _guard_agent_mode(cli_path: tuple[str, ...], label: str) -> None:
+    from core.actions.registry import supports_agent_engine
+
+    if runtime().server and (not cli_path or cli_path[0] != "auth"):
+        nxt = [{"type": "use_local_root", "label": "去掉 --server，改用 --root 本地隔离目录运行"},
+               {"type": "explicit_engine_api", "label": "如确需远程服务批跑，显式传 --engine api", "engine": "api"}]
+        raise CliError("零 API（--engine agent）模式当前仅支持本地 --root 执行，未协商远程服务端引擎协议，未调用旧端点",
+                       code="AGENT_SERVER_UNSUPPORTED", exit_code=EXIT_INPUT,
+                       details={"engine": "agent", "cli_path": list(cli_path), "next_actions": nxt})
+    if supports_agent_engine(cli_path):
+        return
+    nxt = [
+        {"type": "explicit_engine_api", "label": "显式在子命令前加 --engine api 走原模型批跑（会调用已配置模型）",
+         "engine": "api", "cli_path": list(cli_path)},
+        {"type": "use_work_packet", "label": "章节结构映射可改用 tw --root <dir> --json work prepare --kind tender.map"},
+    ]
+    raise CliError(
+        f"命令 {label} 暂未接入零 API（--engine agent）模式；未执行任何模型或外网调用，也绝不自动切换付费 API",
+        code="AGENT_COMMAND_UNSUPPORTED", exit_code=EXIT_INPUT,
+        details={"engine": "agent", "cli_path": list(cli_path), "work_state": "agent_not_integrated",
+                 "supported_kinds": ["tender.map"],
+                 "hint": "可在子命令前显式加 --engine api 使用原模型 API 批跑，或等待后续切片接入零 API 模式；纯结构映射可用 tw work prepare --kind tender.map",
+                 "next_actions": nxt},
+    )
+
+
+def _invoke_guarded(callback: Callable[..., Any], dry_run_plan: bool, args: tuple[Any, ...],
+                    kwargs: dict[str, Any]) -> Any:
+    from interfaces.cli.envelope import dry_run_enabled
+
+    if dry_run_plan and dry_run_enabled():
+        plan = _build_dry_run_plan(callback, kwargs)
+        if plan is not None:
+            emit(plan)
+            hint = take_exit_hint()
+            if hint:
+                raise typer.Exit(hint)
+            return None
+    return callback(*args, **kwargs)
 
 
 class CliGroup(typer.core.TyperGroup):

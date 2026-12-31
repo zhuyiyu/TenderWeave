@@ -13,8 +13,10 @@ import stat
 import threading
 import time
 import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urljoin
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
@@ -80,6 +82,64 @@ _Address = IPv4Address | IPv6Address
 _Network = IPv4Network | IPv6Network
 _AddressClass = Literal["loopback", "private", "public", "blocked"]
 _Origin = tuple[str, str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class EngineConstraint:
+    """Immutable execution engine carried in context (and TW_ENGINE for child threads/processes)."""
+
+    engine: Literal["agent", "api"]
+    action: str = "cli"
+
+    @property
+    def allows_remote_inference(self) -> bool:
+        return self.engine == "api"
+
+
+_ENGINE_CTX: ContextVar[EngineConstraint | None] = ContextVar("tw_engine_constraint", default=None)
+
+
+def active_engine() -> str:
+    ctx = _ENGINE_CTX.get()
+    if ctx is not None:
+        return ctx.engine
+    env = os.environ.get("TW_ENGINE", "").strip().lower()
+    return env if env in {"agent", "api"} else "api"
+
+
+@contextmanager
+def engine_context(constraint: EngineConstraint | None) -> Iterator[None]:
+    prev_env = os.environ.get("TW_ENGINE")
+    token = _ENGINE_CTX.set(constraint)
+    if constraint is None:
+        os.environ.pop("TW_ENGINE", None)
+    else:
+        os.environ["TW_ENGINE"] = constraint.engine
+    try:
+        yield
+    finally:
+        _ENGINE_CTX.reset(token)
+        if prev_env is None:
+            os.environ.pop("TW_ENGINE", None)
+        else:
+            os.environ["TW_ENGINE"] = prev_env
+
+
+def enforce_engine_egress(kind: str, *, action: str = "outbound") -> None:
+    """Fail closed before DNS/TLS/HTTP when running under the zero-API agent engine."""
+    if active_engine() != "agent":
+        return
+    ctx = _ENGINE_CTX.get()
+    label = f"{ctx.action}:{action}" if ctx else action
+    raise SettingsError(
+        "ENGINE_AGENT_EGRESS_BLOCKED", 422,
+        {"reason": "agent_zero_egress", "kind": kind, "engine": "agent", "action": label,
+         "message_zh": (
+             "当前为零 API（--engine agent）模式，已硬阻断模型/视觉/嵌入/重排/远程解析出站请求"
+             f"（类型 {kind}，动作 {label}）；绝不因环境变量或设置库存在模型地址而偷跑，"
+             "如确需调用模型服务请显式传 --engine api。"
+         )},
+    )
 
 
 def _invalid() -> SettingsError:
@@ -490,6 +550,7 @@ class OutboundPolicy:
         return ApprovedEndpoint(endpoint, addresses)
 
     def check_static(self, base_url: str, *, kind: str = "model") -> None:
+        enforce_engine_egress(kind, action="policy.check_static")
         """Reject known policy violations without DNS or an upstream connection."""
         endpoint = _parse_endpoint(base_url)
         self._precheck(endpoint, kind)
@@ -498,6 +559,7 @@ class OutboundPolicy:
 
     def validate(self, base_url: str, *, kind: str = "model",
                  deadline: float | None = None) -> ApprovedEndpoint:
+        enforce_engine_egress(kind, action="policy.validate")
         """Check syntax and the full DNS answer without performing HTTP or TLS."""
         deadline = _deadline(deadline, _DNS_SECONDS)
         endpoint = _parse_endpoint(base_url)
@@ -514,6 +576,7 @@ class OutboundPolicy:
         return self._approve(endpoint, kind, addresses)
 
     async def _validate(self, endpoint: _Endpoint, kind: str, deadline: float) -> ApprovedEndpoint:
+        enforce_engine_egress(kind, action="policy._validate")
         self._precheck(endpoint, kind)
         address = _literal(endpoint.host)
         if address is not None:
@@ -718,6 +781,7 @@ async def _exchange(policy: OutboundPolicy, endpoint: _Endpoint, *, kind: str, t
                     method: str, headers: httpx.Headers, body: bytes, deadline: float,
                     limit: int, model_key: str | None = None,
                     before_send: Callable[[], None] | None = None) -> tuple[int, dict[str, str], bytes]:
+    enforce_engine_egress(kind, action="exchange")
     """Follow at most three same-origin redirects with per-hop validation."""
     current = endpoint
     current_target = target
@@ -803,6 +867,7 @@ class GuardedTransport(httpx.AsyncBaseTransport):
         self._before_send = before_send
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        enforce_engine_egress("model", action="transport.handle_async_request")
         if self._before_send is not None:
             self._before_send()
         endpoint = self._endpoint
@@ -852,6 +917,7 @@ class GuardedTransport(httpx.AsyncBaseTransport):
 def async_model_client(policy: OutboundPolicy, base_url: str, *, timeout: float,
                        deadline: float | None = None, api_key: str = "",
                        before_send: Callable[[], None] | None = None) -> httpx.AsyncClient:
+    enforce_engine_egress("model", action="async_model_client")
     """Build the native OpenAI HTTP client. An empty selected key removes wire auth."""
     base_url = normalize_endpoint(base_url)
     return httpx.AsyncClient(
@@ -881,6 +947,7 @@ def request_json(policy: OutboundPolicy, base_url: str, path: str, *, kind: str 
                  method: str = "GET", payload: dict | None = None, headers: dict | None = None,
                  deadline: float | None = None, limit: int = PROBE_LIMIT,
                  before_send: Callable[[], None] | None = None) -> tuple[int, dict]:
+    enforce_engine_egress(kind, action="request_json")
     """Perform a synchronous, single-attempt request on a server-selected path.
 
     The optional consent read runs after successful TCP/TLS and immediately
@@ -1140,6 +1207,7 @@ async def _exchange_stream(policy: OutboundPolicy, endpoint: _Endpoint, *, kind:
 async def request_stream(policy: OutboundPolicy, base_url: str, path: str, *, kind: str = "model",
                          method: str = "POST", payload: dict | None = None, headers: dict | None = None,
                          deadline: float | None = None, limit: int = MODEL_LIMIT) -> tuple[int, dict[str, str], _GuardedResponseStream]:
+    enforce_engine_egress(kind, action="request_stream")
     """Incremental counterpart to request_json for SSE/chat-completions."""
     deadline = _deadline(deadline, _PROBE_SECONDS if deadline is None else math.inf)
     from core.security.outbound_privacy import enforce_outbound_http_privacy

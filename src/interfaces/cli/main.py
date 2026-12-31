@@ -28,7 +28,7 @@ from core.models import (
 from core.packs.loader import PackRegistry
 from core.services.core import CoreService
 from core.services.pack_catalog import PackCatalogService
-from interfaces.cli import commands_ops, commands_style, commands_templates, commands_workbench
+from interfaces.cli import commands_ops, commands_style, commands_templates, commands_work, commands_workbench
 from interfaces.cli.client import (
     CliGroup, configure as configure_cli, emit as emit_result, guard_command as guard_cli_command,
     runtime as cli_runtime,
@@ -148,6 +148,9 @@ def main(
     offline_fixture: bool = typer.Option(
         False, "--offline-fixture", help="使用教学夹具模型（离线确定性演示）"
     ),
+    engine: str = typer.Option(
+        "agent", "--engine", help="执行引擎：agent=默认零 API 宿主驱动；api=显式模型 API 批跑"
+    ),
     version: bool = typer.Option(False, "--version", is_eager=True, help="显示版本并退出"),
 ) -> None:
     if version:
@@ -180,6 +183,8 @@ def main(
     )
     if timeout < 0:
         raise typer.BadParameter("--timeout 不能为负数", param_hint="--timeout")
+    if engine not in {"agent", "api"}:
+        raise typer.BadParameter("--engine 仅支持 agent 或 api", param_hint="--engine")
     from interfaces.cli.envelope import configure_envelope, validate_fields
     if fields:
         try:
@@ -197,6 +202,7 @@ def main(
         fields=fields,
         dry_run=dry_run,
         offline_fixture=offline_fixture,
+        engine=engine,
         server=resolved_server,
     )
     context = configure_cli(
@@ -204,6 +210,7 @@ def main(
         as_human=as_human, json_output=json_output, wait=wait, timeout=timeout,
         idempotency_key=idempotency_key, bypass_cache=bypass_cache, out=out,
         operator=operator, approver=approver, offline_fixture=offline_fixture,
+        engine=engine,
     )
     context.reset()
 
@@ -555,6 +562,7 @@ def mcp_stdio() -> None:
     run_stdio(_service(), _actor())
 
 
+commands_work.register(app)
 commands_workbench.register(app, project_app=project_app, auth=auth_app)
 commands_ops.register(app)
 commands_style.register(app)

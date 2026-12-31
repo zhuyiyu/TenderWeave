@@ -1,0 +1,481 @@
+"""Host-driven work packet kernel (prepare/status/apply/finish) with pluggable domain handlers."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from core.errors import IdempotencyConflictError, InvalidInputError, InvalidStateError, NotFoundError
+from core.models import ActorContext, Scope
+from core.services.context_assembly import load_registered_source_bytes
+from core.services.parser import SourceParser
+from core.services.workbench.repository import StaleRevisionError, WorkbenchRepository, digest, iso, json_dump, json_load, next_source_version, source_key
+from core.storage.db import ProjectPaths
+from core.storage.worldirs import read_work_nested_bytes, write_work_nested_bytes_atomic
+
+_CMD_RUN, _CMD_PART = "tw.work.run", "tw.work.part"
+_CMD_PREPARE, _CMD_APPLY, _CMD_FINISH = "tw.work.prepare", "tw.work.apply", "tw.work.finish"
+_RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{1,63}$")
+_CLASSES = ("technical_core", "commercial_core", "template_skip")
+_NO_SIDE = {"database": False, "files": False, "tasks": False, "model_calls": False}
+
+@dataclass(frozen=True)
+class WorkDomain:
+    kind: str
+    output_schema: str
+    validate_item: Callable[[dict[str, Any]], dict[str, Any]]
+    build_chapters: Callable[[list[tuple[int, dict[str, Any]]]], list[dict[str, Any]]]
+
+DOMAINS: dict[str, WorkDomain] = {}
+
+def register_work_domain(domain: WorkDomain) -> None:
+    DOMAINS[domain.kind] = domain
+
+def _validate_map_item(item: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(item, dict) or set(item) != {"unit_id", "chapter", "classification"}:
+        raise InvalidInputError("item 字段须严格为 {unit_id, chapter, classification}")
+    uid, title, cls = item["unit_id"], item["chapter"], item["classification"]
+    if not isinstance(uid, str) or not 1 <= len(uid) <= 80 or not isinstance(title, str) or not 1 <= len(title.strip()) <= 160 or any(ord(c) < 32 for c in title):
+        raise InvalidInputError("item.unit_id 或 item.chapter 不合法（chapter 须 1..160 字且无控制符）")
+    if cls not in _CLASSES:
+        raise InvalidInputError("classification 仅允许 technical_core / commercial_core / template_skip")
+    return {"unit_id": uid, "chapter": title.strip(), "classification": cls}
+
+def _map_chapters(ordered: list[tuple[int, dict[str, Any]]]) -> list[dict[str, Any]]:
+    chapters: list[dict[str, Any]] = []
+    for idx, item in ordered:
+        title, cls = item["chapter"], item["classification"]
+        if chapters and chapters[-1]["path"] == title and chapters[-1]["classification"] == cls:
+            chapters[-1]["ordinal_end"], chapters[-1]["unit_count"] = idx, chapters[-1]["unit_count"] + 1
+        else:
+            chapters.append({"chapter_id": f"CH-{len(chapters) + 1:03d}", "parent_id": None, "path": title, "chapter_path": title, "ordinal_start": idx,
+                             "ordinal_end": idx, "classification": cls, "classification_source": "host_agent", "unit_count": 1, "revision": 1})
+    return chapters
+
+register_work_domain(WorkDomain("tender.map", "tender.map/1", _validate_map_item, _map_chapters))
+
+@contextmanager
+def _readonly_scope(projects_root: Path, scope: Scope, actor: ActorContext):
+    """Truly zero-write scoped read: immutable=1 + query_only never create -wal/-shm or touch mtimes."""
+    paths = ProjectPaths.for_project(projects_root, scope.project_id)
+    if paths.project_db.is_symlink() or not paths.project_db.is_file():
+        raise NotFoundError(f"项目不存在: {scope.project_id}")
+    conn = sqlite3.connect(f"file:{paths.project_db}?mode=ro&immutable=1", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute("SELECT project_id FROM projects LIMIT 1").fetchone()
+        if row is None or row["project_id"] != scope.project_id:
+            raise InvalidInputError("项目数据库标识与目录不一致")
+        if conn.execute("SELECT 1 FROM lots WHERE project_id=? AND lot_id=?", (scope.project_id, scope.lot_id)).fetchone() is None:
+            raise NotFoundError("标包不存在或不属于该项目", details={"lot_id": scope.lot_id})
+        yield paths, conn, None
+    finally:
+        conn.close()
+
+def _get_row(conn: Any, scope: Scope, cmd: str, key: str) -> Any:
+    return conn.execute("SELECT * FROM workbench_commands WHERE project_id=? AND lot_id=? AND command=? AND operation_key=?", (scope.project_id, scope.lot_id, cmd, key)).fetchone()
+
+def _save_row(conn: Any, scope: Scope, subject: str, cmd: str, key: str, req_digest: str, receipt: dict[str, Any], upsert: bool = False) -> None:
+    sql = "INSERT INTO workbench_commands(project_id,lot_id,actor_subject,command,operation_key,request_digest,receipt_json,task_id,created_at) VALUES(?,?,?,?,?,?,?,NULL,?) "
+    if upsert:
+        sql += "ON CONFLICT(project_id,lot_id,actor_subject,command,operation_key) DO UPDATE SET request_digest=excluded.request_digest,receipt_json=excluded.receipt_json"
+    conn.execute(sql, (scope.project_id, scope.lot_id, subject, cmd, key, req_digest, json_dump(receipt), iso()))
+
+def _load_run(conn: Any, scope: Scope, run: str) -> dict[str, Any]:
+    if not run or not _RUN_RE.fullmatch(run):
+        raise InvalidInputError("运行编号 run 不合法或缺失", field="run")
+    row = _get_row(conn, scope, _CMD_RUN, run)
+    if row is None:
+        raise NotFoundError("运行不存在或不属于当前标包（拒绝跨标包操作）", details={"run": run, "lot_id": scope.lot_id, "reason": "run_not_in_lot"})
+    m = json_load(row["receipt_json"], {})
+    if m.get("scope") != {"project": scope.project_id, "lot": scope.lot_id}:
+        raise InvalidInputError("运行标包与当前标包不一致", details={"reason": "lot_mismatch"})
+    return m
+
+def _baseline(conn: Any, scope: Scope) -> int:
+    row = conn.execute("SELECT baseline_revision FROM lot_workbench_state WHERE project_id=? AND lot_id=?", (scope.project_id, scope.lot_id)).fetchone()
+    return int(row[0]) if row is not None else 0
+
+def _assert_snapshot(conn: Any, scope: Scope, paths: ProjectPaths, m: dict[str, Any]) -> None:
+    current, snap = _baseline(conn, scope), int(m["baseline_revision"])
+    if current != snap:
+        raise StaleRevisionError("标包基线版本已推进，运行快照已过期，拒绝写入/发布", details={"reason": "stale_baseline", "snapshot_baseline": snap, "current_baseline": current})
+    ref = m["source_ref"]
+    src = conn.execute("SELECT version,sha256 FROM sources WHERE project_id=? AND lot_id=? AND source_doc_id=?", (scope.project_id, scope.lot_id, ref["source_doc_id"])).fetchone()
+    if src is None or int(src["version"]) != int(ref["version"]) or str(src["sha256"]) != str(ref["sha256"]):
+        raise StaleRevisionError("来源文档版本或摘要已变化，拒绝写入/发布", details={"reason": "source_changed"})
+    parts = PurePosixPath(str(ref["relative_path"])).parts
+    raw = read_work_nested_bytes(paths, scope.lot_id, list(parts[2:])) if len(parts) >= 3 else None
+    if raw is None or hashlib.sha256(raw).hexdigest() != ref["sha256"]:
+        raise StaleRevisionError("暂存原件缺失或摘要变化，拒绝写入/发布", details={"reason": "source_blob_changed"})
+
+def _check_idem(conn: Any, scope: Scope, cmd: str, key: str, req_obj: Any) -> dict[str, Any] | None:
+    row = _get_row(conn, scope, cmd, key) if key else None
+    if row is None:
+        return None
+    if row["request_digest"] != digest(req_obj):
+        raise IdempotencyConflictError("同一幂等键已用于不同请求内容，拒绝重放", details={"command": cmd, "idempotency_key": key})
+    return {**json_load(row["receipt_json"], {}), "idempotent_replay": True}
+
+def _dump(paths: ProjectPaths, lot_id: str, segs: list[str], payload: dict[str, Any] | bytes) -> str:
+    data = payload if isinstance(payload, bytes) else (json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    write_work_nested_bytes_atomic(paths, lot_id, segs, data)
+    if read_work_nested_bytes(paths, lot_id, segs) != data:
+        raise InvalidStateError("制品写入后回读校验失败，已回滚事务")
+    return str(paths.work_lot(lot_id).joinpath(*segs))
+
+def _part_entry(m: dict[str, Any], part_id: str) -> dict[str, Any]:
+    for e in m["parts"]:
+        if e["part"] == part_id:
+            return e
+    raise InvalidInputError("分片编号不属于该运行", details={"part": part_id, "reason": "unknown_part"})
+
+def _part_rows(conn: Any, scope: Scope, run_id: str) -> dict[str, dict[str, Any]]:
+    rows = conn.execute("SELECT receipt_json FROM workbench_commands WHERE project_id=? AND lot_id=? AND command=? AND operation_key LIKE ?", (scope.project_id, scope.lot_id, _CMD_PART, f"{run_id}/%")).fetchall()
+    return {d["part"]: d for d in (json_load(r["receipt_json"], {}) for r in rows) if isinstance(d.get("part"), str)}
+
+def _read_published(conn: Any, scope: Scope, m: dict[str, Any]) -> list[dict[str, Any]]:
+    ref = m["source_ref"]
+    rows = conn.execute("SELECT chapter_id,parent_id,path,classification,classification_source,ordinal_start,ordinal_end,revision FROM tender_chapter_map WHERE project_id=? AND lot_id=? AND source_doc_id=? AND source_version=? ORDER BY ordinal_start,chapter_id",
+                        (scope.project_id, scope.lot_id, ref["source_doc_id"], ref["version"])).fetchall()
+    return [{"chapter_id": r["chapter_id"], "parent_id": r["parent_id"], "path": r["path"], "chapter_path": r["path"], "classification": r["classification"],
+             "classification_source": r["classification_source"], "ordinal_start": int(r["ordinal_start"]), "ordinal_end": int(r["ordinal_end"]), "revision": int(r["revision"])} for r in rows]
+
+def _parse_units(filename: str, data: bytes) -> list[dict[str, Any]]:
+    parser = SourceParser()
+    if len(data) > parser.max_bytes:
+        raise InvalidInputError("输入文件超过解析大小上限", field="file")
+    blocks, issues = parser.project_blocks(filename, data, isolate=False)
+    blocking = [i for i in issues if getattr(i, "blocking", False)]
+    if blocking:
+        raise InvalidInputError(f"文档结构解析失败：{getattr(blocking[0], 'detail', '')}", details={"parse_code": getattr(blocking[0], "code", "")})
+    units, headings = [], []
+    for idx, b in enumerate(blocks):
+        lvl, text = int(getattr(b, "heading_level", 0) or 0), str(getattr(b, "text", "") or "").strip()
+        if lvl > 0:
+            headings = [(lv, t) for lv, t in headings if lv < lvl] + [(lvl, text)]
+        units.append({"id": f"U{idx + 1:04d}", "locator": str(getattr(b, "locator", "")), "kind": str(b.kind), "heading_level": lvl, "heading_path": " / ".join(t for _, t in headings), "text": text})
+    if not units:
+        raise InvalidInputError("文档无可切分的正文结构块")
+    return units
+
+def _split_units(units: list[dict[str, Any]], parts_count: int | None, units_per_part: int | None) -> list[list[dict[str, Any]]]:
+    if parts_count is not None:
+        k, n = min(max(1, int(parts_count)), len(units)), len(units)
+        return [units[i * n // k:(i + 1) * n // k] for i in range(k)]
+    step = max(1, min(500, int(units_per_part or 40)))
+    return [units[i:i + step] for i in range(0, len(units), step)]
+
+def _make_packet(domain: WorkDomain, run_id: str, scope: Scope, part_id: str, base_rev: int, ref: dict[str, Any], chunk: list[dict[str, Any]]) -> dict[str, Any]:
+    core = {"schema": "tw.work/1", "kind": domain.kind, "run": run_id, "part": part_id, "epoch": 1, "scope": {"org": "default", "project": scope.project_id, "lot": scope.lot_id},
+            "revisions": {"baseline": base_rev, "source_version": ref["version"]}, "source_ref": {k: ref[k] for k in ("source_doc_id", "version", "sha256", "origin_label")},
+            "targets": [{"id": u["id"], "locator": u["locator"], "kind": u["kind"], "heading_level": u["heading_level"]} for u in chunk],
+            "sources": [{"id": u["id"], "doc_id": ref["source_doc_id"], "version": ref["version"], "sha256": ref["sha256"], "locator": u["locator"], "heading_path": u["heading_path"], "text": u["text"]} for u in chunk],
+            "context_only": [], "limits": {"max_result_bytes": max(32768, 256 * len(chunk) + 4096), "max_items": len(chunk)}, "output_schema": domain.output_schema}
+    in_d = "sha256:" + digest(core)
+    tpl = {"schema": "tw.result/1", "kind": domain.kind, "run": run_id, "part": part_id, "epoch": 1, "input_digest": in_d, "skipped": [], "unread": [], "origin": {"executor": "host_agent"},
+           "items": [{"unit_id": chunk[0]["id"], "chapter": "<所属章节标题>", "classification": "technical_core"}]}
+    return {**core, "input_digest": in_d, "result_template": tpl, "instructions_zh": (
+        "对 targets 每个 id 恰好提交一次归属：items（unit_id/chapter/classification）、skipped（unit_id/reason）或 unread 三集合互斥且并集等于本包 targets。"
+        "classification 仅取 technical_core/commercial_core/template_skip。result_template.items 仅为字段示例，须替换为本片全部目标后再通过 work apply --input 提交。")}
+
+def _load_source(conn: Any, paths: ProjectPaths, scope: Scope, file: Path | None, doc_id: str | None) -> tuple[str, bytes, dict[str, Any] | None]:
+    if bool(file is None) == bool(doc_id is None):
+        raise InvalidInputError("tender.map 需且只需指定 --file 或 --source-doc-id 之一")
+    if doc_id is not None:
+        src = conn.execute("SELECT * FROM sources WHERE project_id=? AND lot_id=? AND source_doc_id=?", (scope.project_id, scope.lot_id, doc_id)).fetchone()
+        if src is None:
+            raise NotFoundError("指定 source_doc_id 在当前标包不存在", details={"source_doc_id": doc_id})
+        loaded = load_registered_source_bytes(paths, scope, dict(src))
+        if loaded is None:
+            raise InvalidInputError("无法读取受管原件（路径或摘要校验未通过）")
+        fn, data = loaded
+        return fn, data, {"source_doc_id": src["source_doc_id"], "version": int(src["version"]), "sha256": src["sha256"], "relative_path": src["relative_path"], "origin_label": fn}
+    assert file is not None
+    fp = file.expanduser()
+    if fp.is_symlink() or not fp.is_file() or fp.suffix.lower() != ".docx":
+        raise InvalidInputError("--file 须为存在的非符号链接 .docx 常规文件", field="file")
+    return fp.name, fp.read_bytes(), None
+
+def _packet_out(pkt: dict[str, Any] | None, m: dict[str, Any], engine: str, dry_run: bool, part_state: str, paths: ProjectPaths) -> dict[str, Any]:
+    parts, run_id, lot = m["parts"], m["run"], m["scope"]["lot"]
+    acc = [p["part"] for p in parts if p["state"] == "accepted"]
+    missing = [p["part"] for p in parts if p["state"] != "accepted"]
+    path = str(paths.work_lot(lot) / "agent_work" / run_id / "packets" / f"{pkt['part']}.json") if pkt else None
+    nxt = ([{"actor": "agent", "type": "work_apply", "reason": "宿主完成本片后提交结果", "part": pkt["part"]}] if pkt is not None and part_state != "accepted" else
+           [{"actor": "agent", "type": "work_prepare", "reason": f"领取下一片 {missing[0]}", "part": missing[0]}] if missing else
+           [{"actor": "agent", "type": "work_finish", "reason": "全部片已交，执行 finish 发布", "run": run_id}] if m["state"] != "published" else
+           [{"actor": "agent", "type": "work_status", "reason": "运行已发布，回读章节清单", "run": run_id}])
+    ws = "published" if m["state"] == "published" else ("needs_agent" if missing else "ready")
+    return {"ok": True, "dry_run": dry_run, "engine": engine, "action": "work.prepare", "schema": "tw.work.prepare/1", "run": run_id, "kind": m["kind"],
+            "part": pkt["part"] if pkt else None, "epoch": pkt["epoch"] if pkt else None, "part_state": part_state, "work_state": ws, "total_parts": len(parts),
+            "accepted_count": len(acc), "accepted_part_ids": acc, "missing_part_ids": missing, "input_digest": pkt["input_digest"] if pkt else None,
+            "packet": pkt, "packet_path": path, "next_actions": nxt, "side_effects": dict(_NO_SIDE)}
+
+def prepare_work(projects_root: Path, scope: Scope, actor: ActorContext, *, engine: str, kind: str | None = None, run: str | None = None, part: str | None = None,
+                 file: Path | None = None, source_doc_id: str | None = None, parts_count: int | None = None, units_per_part: int | None = None,
+                 idempotency_key: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+    repo = WorkbenchRepository(projects_root)
+    if run:
+        with _readonly_scope(projects_root, scope, actor) as (paths, conn, _):
+            m = _load_run(conn, scope, run)
+            target = _part_entry(m, part)["part"] if part else next((p["part"] for p in m["parts"] if p["state"] != "accepted"), None)
+            if target is None:
+                return _packet_out(None, m, engine, dry_run, "none", paths)
+            raw = read_work_nested_bytes(paths, scope.lot_id, ["agent_work", run, "packets", f"{target}.json"])
+            if raw is None:
+                raise InvalidStateError("任务包文件缺失，拒绝继续", details={"part": target})
+            pkt = json.loads(raw.decode("utf-8"))
+            meta = _part_entry(m, target)
+            core = {k: v for k, v in pkt.items() if k not in {"input_digest", "result_template", "instructions_zh"}}
+            if ("sha256:" + digest(core)) != meta["input_digest"] or pkt.get("input_digest") != meta["input_digest"]:
+                raise InvalidStateError("任务包内容摘要校验失败（可能被篡改）", details={"part": target})
+            return _packet_out(pkt, m, engine, dry_run, meta["state"], paths)
+    if not kind or kind not in DOMAINS:
+        raise InvalidInputError(f"首次 work prepare 需指定已接入的 --kind（当前支持：{', '.join(sorted(DOMAINS))}）", field="kind")
+    domain = DOMAINS[kind]
+    if dry_run:
+        with _readonly_scope(projects_root, scope, actor) as (paths, conn, _):
+            fn, data, ref = _load_source(conn, paths, scope, file, source_doc_id)
+            chunks = _split_units(_parse_units(fn, data), parts_count, units_per_part)
+            pref = ref or {"source_doc_id": "<prepare 时分配>", "version": 1, "sha256": hashlib.sha256(data).hexdigest(), "origin_label": fn}
+            return {"ok": True, "dry_run": True, "engine": engine, "action": "work.prepare", "kind": kind, "work_state": "planned", "would_write": False,
+                    "total_parts": len(chunks), "total_units": sum(len(c) for c in chunks), "baseline_revision": _baseline(conn, scope), "source_ref": pref,
+                    "planned_parts": [{"part": f"P{i + 1}", "unit_count": len(c), "chars": sum(len(u["text"]) for u in c)} for i, c in enumerate(chunks)],
+                    "side_effects": dict(_NO_SIDE), "message": "预演完成：未写入数据库、未落盘任务包或收据、未调用模型"}
+    with repo.transaction(scope, actor) as (paths, conn, _):
+        prep_req = {"kind": kind, "project": scope.project_id, "lot": scope.lot_id, "file": str(file.expanduser().resolve()) if file else None,
+                    "source_doc_id": source_doc_id, "parts": parts_count, "units_per_part": units_per_part}
+        if idempotency_key and (replay := _check_idem(conn, scope, _CMD_PREPARE, idempotency_key, prep_req)):
+            return {**replay, "ok": True, "dry_run": False}
+        run_id = "R-" + uuid.uuid4().hex[:16].upper()
+        fn, data, ref = _load_source(conn, paths, scope, file, source_doc_id)
+        chunks = _split_units(_parse_units(fn, data), parts_count, units_per_part)
+        if ref is None:
+            suffix, sha = Path(fn).suffix.lower(), hashlib.sha256(data).hexdigest()
+            rel = f"02_work/{scope.lot_id}/agent_work/{run_id}/source{suffix}"
+            _dump(paths, scope.lot_id, ["agent_work", run_id, f"source{suffix}"], data)
+            key = source_key(fn)
+            ver, sup = next_source_version(conn, scope, key)
+            doc_id = f"SRC-{run_id[2:]}"
+            conn.execute("INSERT INTO sources(project_id,lot_id,source_doc_id,source_key,version,version_label,source_kind,relative_path,origin_label,sha256,ingest_state,ext_json,supersedes_source_doc_id,operator,created_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (scope.project_id, scope.lot_id, doc_id, key, ver, f"v{ver}.0", "procurement", rel, fn, sha, "registered", json_dump({"origin": "agent_work", "work_run": run_id}), sup, actor.operator, iso(), "default"))
+            ref = {"source_doc_id": doc_id, "version": ver, "sha256": sha, "relative_path": rel, "origin_label": fn}
+        base_rev = _baseline(conn, scope)
+        pkts = [_make_packet(domain, run_id, scope, f"P{i + 1}", base_rev, ref, c) for i, c in enumerate(chunks)]
+        metas = [{"part": p["part"], "epoch": 1, "state": "issued", "input_digest": p["input_digest"], "unit_ids": [t["id"] for t in p["targets"]], "max_result_bytes": p["limits"]["max_result_bytes"]} for p in pkts]
+        m = {"schema": "tw.work.run/1", "run": run_id, "kind": kind, "engine": engine, "owner": actor.operator, "scope": {"project": scope.project_id, "lot": scope.lot_id},
+             "state": "issued", "version": 1, "publish_version": 0, "baseline_revision": base_rev, "snapshot_baseline_revision": base_rev, "source_ref": ref, "parts": metas, "created_at": iso()}
+        _save_row(conn, scope, actor.operator, _CMD_RUN, run_id, digest({"run": run_id, "at": m["created_at"]}), m)
+        for p in pkts:
+            _dump(paths, scope.lot_id, ["agent_work", run_id, "packets", f"{p['part']}.json"], p)
+        out = _packet_out(pkts[0], m, engine, False, "issued", paths)
+        if idempotency_key:
+            _save_row(conn, scope, actor.operator, _CMD_PREPARE, idempotency_key, digest(prep_req), out)
+        return out
+
+def _check_items(domain: WorkDomain, meta: dict[str, Any], result: dict[str, Any], raw_bytes: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    if raw_bytes > int(meta["max_result_bytes"]):
+        raise InvalidInputError("结果字节数超过该分片上限", details={"max_result_bytes": meta["max_result_bytes"]})
+    items, skipped, unread = result.get("items"), result.get("skipped") or [], result.get("unread") or []
+    if not isinstance(items, list) or not isinstance(skipped, list) or not isinstance(unread, list):
+        raise InvalidInputError("result.items 必须为数组，skipped/unread 如提供也必须为数组")
+    n_items = [domain.validate_item(x) for x in items]
+    n_skipped: list[dict[str, Any]] = []
+    for s in skipped:
+        if not isinstance(s, dict) or set(s) != {"unit_id", "reason"} or not isinstance(s["unit_id"], str) or not isinstance(s["reason"], str) or len(s["reason"].strip()) < 2:
+            raise InvalidInputError("skipped 元素须为 {unit_id, reason} 且 reason 非空（≥2 字符）")
+        n_skipped.append({"unit_id": s["unit_id"], "reason": s["reason"].strip()[:300]})
+    n_unread: list[str] = []
+    for u in unread:
+        uid = u if isinstance(u, str) else (u.get("unit_id") if isinstance(u, dict) else None)
+        if not isinstance(uid, str):
+            raise InvalidInputError("unread 元素须为 unit_id 字符串或含 unit_id 的对象")
+        n_unread.append(uid)
+    a_s, s_s, u_s = {i["unit_id"] for i in n_items}, {s["unit_id"] for s in n_skipped}, set(n_unread)
+    exp, union, ov = set(meta["unit_ids"]), a_s | s_s | u_s, (a_s & s_s) | (a_s & u_s) | (s_s & u_s)
+    if len(n_items) != len(a_s) or len(n_skipped) != len(s_s) or len(n_unread) != len(u_s) or ov or union != exp:
+        raise InvalidInputError("提交集合不满足 items ∪ skipped ∪ unread 互斥且等于本片 targets", details={"missing_unit_ids": sorted(exp - union)[:20], "unknown_unit_ids": sorted(union - exp)[:20], "overlap_unit_ids": sorted(ov)[:20]})
+    return n_items, n_skipped, n_unread
+
+def _apply_out(r: dict[str, Any], m: dict[str, Any], engine: str, dry_run: bool, replay: bool) -> dict[str, Any]:
+    acc = [p["part"] for p in m["parts"] if p["state"] == "accepted"]
+    rem = [p["part"] for p in m["parts"] if p["state"] != "accepted"]
+    nxt = [{"actor": "agent", "type": "work_finish", "reason": "全部片已提交，执行 finish 发布", "run": m["run"]}] if not rem else [{"actor": "agent", "type": "work_prepare", "reason": f"领取下一片 {rem[0]}", "part": rem[0]}]
+    clean = {k: v for k, v in r.items() if k not in {"items", "skipped", "unread", "origin_declared", "ok"}}
+    return {"ok": True, "dry_run": dry_run, "engine": engine, **clean, "idempotent_replay": replay, "work_state": "ready" if not rem else "needs_agent",
+            "accepted_count": len(acc), "accepted_part_ids": acc, "remaining_part_ids": rem, "llm_invocations_added": 0, "next_actions": nxt}
+
+def apply_work(projects_root: Path, scope: Scope, actor: ActorContext, *, result: dict[str, Any], raw_bytes: int, engine: str, idempotency_key: str | None,
+               cli_run: str | None = None, cli_part: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+    if not isinstance(result, dict) or result.get("schema") not in (None, "tw.result/1"):
+        raise InvalidInputError("结果须为 schema=tw.result/1 的 JSON 对象")
+    for fn, cv in (("run", cli_run), ("part", cli_part)):
+        if cv and result.get(fn) and str(result[fn]) != cv:
+            raise InvalidInputError(f"结果 {fn} 与命令行参数不一致", field=fn)
+    run_id, part_id = str(result.get("run") or cli_run or ""), str(result.get("part") or cli_part or "")
+    if not run_id or not part_id:
+        raise InvalidInputError("apply 需明确 run 与 part（在结果 JSON 或 --run/--part 中提供）")
+    repo = WorkbenchRepository(projects_root)
+    cm = _readonly_scope(projects_root, scope, actor) if dry_run else repo.transaction(scope, actor)
+    with cm as (paths, conn, _):
+        m = _load_run(conn, scope, run_id)
+        if result.get("kind") and result["kind"] != m["kind"]:
+            raise InvalidInputError("结果 kind 与运行不一致", details={"reason": "kind_mismatch"})
+        rs = result.get("scope")
+        if isinstance(rs, dict):
+            rp, rl = rs.get("project", rs.get("project_id")), rs.get("lot", rs.get("lot_id"))
+            if (rp is not None and rp != scope.project_id) or (rl is not None and rl != scope.lot_id):
+                raise InvalidInputError("结果 scope 与当前标包不一致（拒绝跨标包提交）", details={"reason": "lot_mismatch"})
+        meta = _part_entry(m, part_id)
+        ep = result.get("epoch", meta["epoch"])
+        if isinstance(ep, bool) or not isinstance(ep, int) or ep != int(meta["epoch"]):
+            raise StaleRevisionError("分片 epoch 已过期或与当前片不一致（旧片拒收）", details={"reason": "stale_epoch", "expected_epoch": meta["epoch"], "got_epoch": ep})
+        if not result.get("input_digest") or result["input_digest"] != meta["input_digest"]:
+            raise StaleRevisionError("input_digest 与派发分片不匹配（错片/错标包/旧片拒收）", details={"reason": "input_digest_mismatch", "part": part_id})
+        body = {k: result.get(k) for k in ("items", "skipped", "unread", "epoch", "input_digest")}
+        cdig = digest({"run": run_id, "part": part_id, "body": body})
+        ikey = idempotency_key or f"auto:{run_id}:{part_id}:{cdig}"
+        req_obj = {"action": "work.apply", "run": run_id, "part": part_id, "candidate_digest": cdig}
+        if (replay := _check_idem(conn, scope, _CMD_APPLY, ikey, req_obj)) is not None:
+            return {**replay, "ok": True, "dry_run": dry_run, "version": m["version"], "engine": engine}
+        if m["state"] == "published":
+            raise InvalidStateError("运行已发布，分片已封存，拒绝继续写入", details={"reason": "run_published"})
+        _assert_snapshot(conn, scope, paths, m)
+        existing = _get_row(conn, scope, _CMD_PART, f"{run_id}/{part_id}")
+        if existing is not None:
+            if existing["request_digest"] == cdig:
+                return _apply_out(json_load(existing["receipt_json"], {}), m, engine, dry_run, True)
+            raise InvalidInputError("该分片已提交不同候选，拒绝重复交片覆盖", code="IDEMPOTENCY_CONFLICT", details={"reason": "part_already_accepted"})
+        n_items, n_sk, n_un = _check_items(DOMAINS[m["kind"]], meta, result, raw_bytes)
+        if dry_run:
+            return {"ok": True, "dry_run": True, "engine": engine, "action": "work.apply", "run": run_id, "part": part_id, "epoch": ep, "would_accept": True, "version": m["version"],
+                    "idempotent_replay": False, "item_count": len(n_items), "skipped_count": len(n_sk), "unread_count": len(n_un), "work_state": "validated_preview",
+                    "llm_invocations_added": 0, "side_effects": dict(_NO_SIDE), "message": "预验通过：未写入数据库、候选、收据文件或模型日志"}
+        nver, rid = int(m["version"]) + 1, "WRC-" + uuid.uuid4().hex[:14].upper()
+        full = {"schema": "tw.receipt/1", "receipt_id": rid, "action": "work.apply", "engine": engine, "run": run_id, "part": part_id, "epoch": ep, "kind": m["kind"], "scope": m["scope"],
+                "input_digest": meta["input_digest"], "result_digest": "sha256:" + cdig, "idempotency_key": ikey, "actor": actor.operator, "owner": m["owner"], "version": nver,
+                "accepted_at": iso(), "item_count": len(n_items), "skipped_count": len(n_sk), "unread_count": len(n_un), "validated": True,
+                "items": n_items, "skipped": n_sk, "unread": n_un, "origin_declared": result.get("origin") if isinstance(result.get("origin"), dict) else {}}
+        pub = {k: v for k, v in full.items() if k not in {"items", "skipped", "unread", "origin_declared"}}
+        _dump(paths, scope.lot_id, ["agent_work", run_id, "receipts", f"{part_id}-e{ep}.json"], full)
+        _save_row(conn, scope, m["owner"], _CMD_PART, f"{run_id}/{part_id}", cdig, full)
+        _save_row(conn, scope, m["owner"], _CMD_APPLY, ikey, digest(req_obj), pub)
+        for p in m["parts"]:
+            if p["part"] == part_id:
+                p.update({"state": "accepted", "result_digest": full["result_digest"]})
+        m["version"] = nver
+        if all(p["state"] == "accepted" for p in m["parts"]):
+            m["state"] = "ready"
+        _save_row(conn, scope, m["owner"], _CMD_RUN, run_id, digest({"run": run_id, "v": nver}), m, upsert=True)
+        return _apply_out(pub, m, engine, False, False)
+
+def _collect(conn: Any, scope: Scope, paths: ProjectPaths, m: dict[str, Any], recs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    _assert_snapshot(conn, scope, paths, m)
+    missing = [p["part"] for p in m["parts"] if p["part"] not in recs]
+    if missing:
+        raise InvalidStateError(f"缺少 {len(missing)} 个未提交分片，拒绝发布", details={"reason": "missing_parts", "missing_part_ids": missing, "accepted_count": len(m["parts"]) - len(missing), "total_parts": len(m["parts"])})
+    ordered, sk_all, un_all, seen, idx = [], [], [], set(), 0
+    for p in m["parts"]:
+        r = recs[p["part"]]
+        if int(r["epoch"]) != int(p["epoch"]) or r["input_digest"] != p["input_digest"]:
+            raise StaleRevisionError("已交片收据 epoch/输入摘要与当前清单不一致（过期片拒发）", details={"reason": "stale_part_receipt", "part": p["part"]})
+        by_uid, sk_map = {i["unit_id"]: i for i in r["items"]}, {s["unit_id"]: s for s in r["skipped"]}
+        for uid in p["unit_ids"]:
+            if uid in seen:
+                raise InvalidStateError("分片目标存在跨片重复单元，拒绝发布", details={"unit_id": uid})
+            seen.add(uid)
+            ordered.append((idx, by_uid[uid])) if uid in by_uid else (sk_all.append(sk_map[uid]) if uid in sk_map else un_all.append(uid))
+            idx += 1
+    if un_all:
+        raise InvalidStateError("存在未读单元（unread），不能冒充全集正式发布", details={"reason": "unread_units", "unread_unit_ids": un_all[:50]})
+    return {"ordered": ordered, "skipped": sk_all}
+
+def _publish(conn: Any, scope: Scope, m: dict[str, Any], chapters: list[dict[str, Any]]) -> None:
+    ref = m["source_ref"]
+    conn.execute("DELETE FROM tender_chapter_map WHERE project_id=? AND lot_id=? AND source_doc_id=? AND source_version=?", (scope.project_id, scope.lot_id, ref["source_doc_id"], ref["version"]))
+    for ch in chapters:
+        conn.execute("INSERT INTO tender_chapter_map(project_id,lot_id,source_doc_id,source_version,chapter_id,parent_id,path,ordinal_start,ordinal_end,classification,classification_source,source_ranges_json,template_anchors_json,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
+                     (scope.project_id, scope.lot_id, ref["source_doc_id"], ref["version"], ch["chapter_id"], ch["parent_id"], ch["path"], ch["ordinal_start"], ch["ordinal_end"], ch["classification"], ch["classification_source"], json_dump([[ch["ordinal_start"], ch["ordinal_end"]]]), "[]"))
+
+def _fin_next(scope: Scope, root: Path) -> list[dict[str, Any]]:
+    cmd = f"tw --root {root} --json tender view -p {scope.project_id} -l {scope.lot_id}"
+    return [{"type": "read_back", "reason": "回读已发布章节清单（tender view chapter_map 或 work status）", "suggested_command": cmd, "command": cmd},
+            {"type": "human_scope_confirm", "reason": "由自然人核对章节归属并确认招标范围（后续切片）"}]
+
+def finish_work(projects_root: Path, scope: Scope, actor: ActorContext, *, run_id: str, engine: str, idempotency_key: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+    repo = WorkbenchRepository(projects_root)
+    cm = _readonly_scope(projects_root, scope, actor) if dry_run else repo.transaction(scope, actor)
+    with cm as (paths, conn, _):
+        m = _load_run(conn, scope, run_id)
+        if m["state"] == "published":
+            saved = m.get("last_finish_receipt") or {}
+            if idempotency_key and idempotency_key != saved.get("idempotency_key"):
+                raise InvalidStateError("运行已完成发布，拒绝用新幂等键重复发布增版本", details={"reason": "already_published", "publish_version": m["publish_version"]})
+            live = _read_published(conn, scope, m)
+            return {**saved, "ok": True, "dry_run": dry_run, "idempotent_replay": True, "work_state": "published", "chapter_count": len(live), "chapters": live, "chapter_map": live, "llm_invocations_added": 0, "next_actions": _fin_next(scope, projects_root)}
+        recs = _part_rows(conn, scope, run_id)
+        cov = _collect(conn, scope, paths, m, recs)
+        built = DOMAINS[m["kind"]].build_chapters(cov["ordered"])
+        if not built:
+            raise InvalidStateError("没有可发布的章节映射结果")
+        prev_base = int(m["baseline_revision"])
+        if dry_run:
+            return {"ok": True, "dry_run": True, "engine": engine, "action": "work.finish", "run": run_id, "kind": m["kind"], "work_state": "ready", "would_publish": True, "publish_version": m["publish_version"],
+                    "previous_baseline_revision": prev_base, "chapter_count": len(built), "chapters_preview": built, "llm_invocations_added": 0, "side_effects": dict(_NO_SIDE),
+                    "message": "预演完成：全集与快照核对通过，未写入章节表、未推进基线版本、未落盘收据"}
+        new_base = WorkbenchRepository.bump(conn, scope, "baseline_revision", expected=prev_base)
+        pv, fkey = int(m["publish_version"]) + 1, idempotency_key or f"finish:{run_id}:{int(m['publish_version']) + 1}"
+        rpath = str(paths.work_lot(scope.lot_id) / "agent_work" / run_id / "receipts" / "finish.json")
+        res = {"ok": True, "dry_run": False, "engine": engine, "action": "work.finish", "schema": "tw.receipt/1", "receipt_id": "WRF-" + uuid.uuid4().hex[:14].upper(), "run": run_id,
+               "kind": m["kind"], "scope": m["scope"], "work_state": "published", "actor": actor.operator, "publish_version": pv, "previous_baseline_revision": prev_base, "baseline_revision": new_base,
+               "result_digest": "sha256:" + digest([recs[p["part"]]["result_digest"] for p in m["parts"]]), "chapter_count": len(built), "source_ref": m["source_ref"], "skipped": cov["skipped"],
+               "pending_confirmations": ["招标范围人工确认（后续切片）"], "invalidated_downstream": [], "llm_invocations_added": 0, "receipt_path": rpath, "idempotency_key": fkey, "created_at": iso(),
+               "chapters": built, "chapter_map": built, "next_actions": _fin_next(scope, projects_root)}
+        _publish(conn, scope, m, built)
+        _dump(paths, scope.lot_id, ["agent_work", run_id, "receipts", "finish.json"], res)
+        res["chapter_map_path"] = _dump(paths, scope.lot_id, ["agent_work", run_id, "chapter_map.json"], {"run": run_id, "publish_version": pv, "chapters": built})
+        _save_row(conn, scope, m["owner"], _CMD_FINISH, fkey, digest({"run": run_id, "pv": pv}), res)
+        m.update({"state": "published", "publish_version": pv, "baseline_revision": new_base, "last_finish_receipt": res})
+        _save_row(conn, scope, m["owner"], _CMD_RUN, run_id, digest({"run": run_id, "pv": pv}), m, upsert=True)
+        return {**res, "idempotent_replay": False}
+
+def _ws(m: dict[str, Any]) -> str:
+    return "published" if m["state"] == "published" else ("ready" if all(p["state"] == "accepted" for p in m["parts"]) else "needs_agent")
+
+def status_work(projects_root: Path, scope: Scope, actor: ActorContext, *, run_id: str | None, engine: str) -> dict[str, Any]:
+    with _readonly_scope(projects_root, scope, actor) as (paths, conn, _):
+        if not run_id:
+            rows = conn.execute("SELECT receipt_json FROM workbench_commands WHERE project_id=? AND lot_id=? AND command=? ORDER BY created_at DESC LIMIT 50", (scope.project_id, scope.lot_id, _CMD_RUN)).fetchall()
+            runs = [{"run": m["run"], "kind": m["kind"], "work_state": _ws(m), "total_parts": len(m["parts"]), "accepted_count": sum(1 for p in m["parts"] if p["state"] == "accepted"), "publish_version": m["publish_version"], "version": m["version"]} for m in (json_load(r["receipt_json"], {}) for r in rows)]
+            return {"ok": True, "engine": engine, "action": "work.status", "runs": runs, "run_count": len(runs)}
+        m = _load_run(conn, scope, run_id)
+        recs = _part_rows(conn, scope, run_id)
+        acc, missing, stale, precs, unread = [], [], [], [], []
+        for p in m["parts"]:
+            r = recs.get(p["part"])
+            if r is not None and p["state"] == "accepted" and int(r["epoch"]) == int(p["epoch"]) and r["input_digest"] == p["input_digest"]:
+                acc.append(p["part"])
+                unread.extend(r.get("unread") or [])
+                precs.append({k: r.get(k) for k in ("receipt_id", "part", "epoch", "input_digest", "result_digest", "idempotency_key", "version", "item_count", "skipped_count", "accepted_at")})
+            else:
+                if r is not None:
+                    stale.append(p["part"])
+                missing.append(p["part"])
+        live_b, ws, cur = _baseline(conn, scope), _ws(m), (missing[0] if missing else None)
+        chs = _read_published(conn, scope, m) if ws == "published" else []
+        nxt = [{"actor": "agent", "type": "work_prepare", "reason": f"续取下一片 {cur}", "part": cur}] if cur else ([{"actor": "agent", "type": "work_finish", "reason": "全集已交，执行 finish 发布", "run": run_id}] if ws == "ready" else _fin_next(scope, projects_root))
+        return {"ok": True, "engine": engine, "action": "work.status", "schema": "tw.work.status/1", "run": run_id, "kind": m["kind"], "work_state": ws, "state": m["state"], "scope": m["scope"],
+                "version": m["version"], "publish_version": m["publish_version"], "baseline_revision": live_b, "snapshot_baseline_revision": m["snapshot_baseline_revision"],
+                "snapshot_stale": ws != "published" and live_b != int(m["baseline_revision"]), "total_parts": len(m["parts"]), "accepted_count": len(acc), "accepted_part_ids": acc,
+                "missing_part_ids": missing, "current_part": cur, "stale_part_ids": stale, "unread_unit_ids": unread, "failed_part_ids": [], "needs_human": ws == "published",
+                "part_receipts": precs, "chapters": chs, "chapter_map": chs, "llm_invocations_added": 0, "next_actions": nxt,
+                "receipts_dir": str(paths.work_lot(scope.lot_id) / "agent_work" / run_id / "receipts")}

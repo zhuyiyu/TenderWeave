@@ -1,13 +1,13 @@
 ---
 name: tw-cli
-description: "通过 tw --json CLI 安全接入织标工作台 · TenderWeave：--root 隔离或 --server 直连，遵守全局选项位置、统一信封与退出码、预演→写入→复核节奏和五模块 Skill 导航。"
+description: "通过 tw --json CLI 安全接入织标工作台 · TenderWeave：默认 --engine agent 零 API 宿主驱动与 --engine api 显式批跑，tw work 任务包节奏、幂等续做、预演零写与统一退出码。"
 ---
 # 织标工作台 · TenderWeave CLI 接入与通用约定
 
 ## 1. 接入模式
 
 - 在宿主 Agent 运行环境中，如系统已注入 `TW_SERVER_URL` 与访问令牌 `TW_API_TOKEN`，可直接执行 `tw --json ...`；未注入时使用 `--root` 或 `--server` 显式接入。
-- `tw` 是唯一命令入口；所有子命令与参数、输出信封、退出码与环境变量统一使用 `tw` / `TW_*` 约定，直接执行 `tw --json ...`。
+- `tw` 是唯一命令入口，统一使用 `tw` / `TW_*` 约定。**默认 `--engine agent`（零 API 宿主驱动）**：即使预置了 `TW_MODEL_*` 也不调用模型/视觉/嵌入/重排/远程解析端点（硬阻断并抛 `ENGINE_AGENT_EGRESS_BLOCKED`，宿主任务写独立任务收据而不新增 `llm_invocation_logs`）；只有显式传 `--engine api` 才走原有模型 API 批跑，绝不按有无 Key 自动切换。
 - **必须通过 CLI 或 HTTP API 读写业务数据**，保留权限校验与审计；**严禁**直接打开或修改任何本地 `project.db`、`settings.db` 等 SQLite 文件绕过 API。
 - 若遇 `CONNECTION_FAILED` 或 `UNAUTHENTICATED`，先检查 `TW_SERVER_URL` 与令牌环境变量，或查看 `tw --json auth status`；不要改读本地数据库绕过。
 - 服务直连：`--server <url>`（或 `TW_SERVER_URL`）。服务令牌默认读 `TW_API_TOKEN` 或 `--token-file <0600 文件>`；需人类审批/覆盖/正式导出时使用 `tw auth login-session` 写入的人类会话（目录 `0700`、文件 `0600`）。
@@ -17,14 +17,35 @@ description: "通过 tw --json CLI 安全接入织标工作台 · TenderWeave：
 
 ## 2. 固定节奏与重试铁律
 
+0. 引擎边界：默认 `--engine agent` 下，已接入的本地确定性命令（如 `project`/`lot`/`source register`/`source search`/`tender view`/`tender verify`/`tender intake`/`rag` 本地词法检索等）与 `tw work` 直接执行；未接入的旧语义命令（如 `tender ingest`、`tender extract-chapter`、`deviation draft`、`outline generate`、`draft chapter`/`rewrite`、`review run`/`fresh-check`、`vendors upload-return`、`style extract`/`learn`、`copilot` 等）明确返回结构化错误 `AGENT_COMMAND_UNSUPPORTED`（退出码 `2`，含 `hint` 与 `next_actions`），未执行任何模型或外网调用。确需原模型批跑时由用户明确授权并在子命令前显式加 `--engine api`（`--server` 远程批跑同理需 `--engine api`）。
 1. 所有写命令固定按 **预演 → 写入 → 复核** 三步：先加 `--dry-run` 预演查看 `planned_changes` 与影响范围，确认无误后再正式执行，最后用 `verify`/`show`/`report` 回读状态与 revision。
 2. 自愈重试最多 **2 次**：每次重试必须先依据退出码、`anomalies[]`、`next_actions[]` 与最新 revision 修正输入或环境；连续 2 次失败立即停机，不得盲目重放同一请求，向用户回报 `request_id`、`error_code` 与已收集证据。
 3. 人类确认、审批、锁门禁（退出码 `3`）必须停机等待自然人；禁止模型自行“确认”、伪造确认人或绕过人工门禁。
 4. **独立只读子代理盲审**：凡执行标书体检、交叉核对或复审，强烈建议宿主 Agent 派发一个全新的隔离只读子代理（fresh subagent）执行，严禁携带撰写/改稿阶段的对话历史与草稿思路；仅向子代理传入招标原文/澄清、待审投标文件、上轮缺陷清单（如有）及审查范围；盲审子代理只读不改稿，仅输出带原文定位的缺陷清单与六态处置建议；若当前宿主 Agent 不支持派发子代理，须明确提示用户新开一个干净对话再加载 `tw-module-e-review` 独立复核。
 
+## 2.1 零 API 任务包节奏（`tw work`，S1 支持 `kind=tender.map`）
+
+- 最小闭环：读取一片 → 宿主填写章节归属 → 预验/提交 → 续取下一片 → 全集发布后回读。当前仅开放 `--kind tender.map`；其余语义 `kind` 或未接入旧命令在 `agent` 下均明确拒绝，绝不降级冒充 AI 完成。
+
+```bash
+tw --root ./ws --json --idempotency-key prep-1 --out ./p1.json work prepare -p PRJ-1 -l LOT-01 --kind tender.map --file ./rfp.docx --parts 2
+tw --root ./ws --json --dry-run --idempotency-key ans-1 work apply -p PRJ-1 -l LOT-01 --input ./r1.json
+tw --root ./ws --json --idempotency-key ans-1 work apply -p PRJ-1 -l LOT-01 --input ./r1.json
+tw --root ./ws --json work prepare -p PRJ-1 -l LOT-01 --run <R1> --out ./p2.json
+tw --root ./ws --json --idempotency-key fin-1 work finish -p PRJ-1 -l LOT-01 --run <R1>
+tw --root ./ws --json work status -p PRJ-1 -l LOT-01 --run <R1>
+```
+
+- `prepare`：首次给 `--kind` 与 `--file`（本地 DOCX，只读不改原件）或已登记的 `--source-doc-id`，可用 `--parts N` 或 `--units-per-part K` 控制切分。返回 `run`、`part`、`input_digest` 和 `packet`（含 `sources`、`targets`、`result_template`、`instructions_zh`，并原子写入 `--out` 与受管工作目录）；续取只给 `--run`（可选 `--part`），全部已交时 `work_state="ready"` 且 `packet=null`。
+- 结果格式（`tw.result/1`，用 `--input <file>` 或 `--input -` 从 stdin 传，禁止正文塞进命令行）：从 `result_template` 复制 `schema/kind/run/part/epoch/input_digest`，把 `items` 填成本片全部目标的 `{"unit_id","chapter","classification"}`（`classification` 取 `technical_core`/`commercial_core`/`template_skip`）；可选 `skipped:[{"unit_id","reason"}]`（理由≥2字）与 `unread:[unit_id]`，要求 `items ∪ skipped ∪ unread = targets` 且三集合互斥、无未知字段、JSON 无重复键。
+- 幂等与版本：务必给稳定 `--idempotency-key`（不传时按内容派生确定性键）。同键同请求返回 `idempotent_replay=true`，`version`/`baseline_revision`/`workbench_commands` 行数均不变；同键异文报 `IDEMPOTENCY_CONFLICT`；不同键对同一 `(run,part,epoch)` 重交不同候选也拒绝覆盖。每次新片验收入账 `version` +1，但不提前推进全局 `baseline_revision`（防兄弟片互踢），仅 `finish` 发布时 +1。
+- 拒发与事务回滚（退出码均为 `2`）：跨标包（`-p/-l` 不属于该运行或结果 `scope` 不符）、旧 `epoch`、错 `input_digest`、标包 `baseline_revision` 或来源 `sha256` 快照漂移、缺片、`unread` 未清、`--server` 未协商协议。失败整事务回滚，不写入也不覆盖 `tender_chapter_map`。
+- 预演与续做：`--dry-run` 进入领域只读预检（只读连接 + `query_only`），`prepare` 返回 `planned_parts` 体量估计、`apply` 返回 `would_accept`、`finish` 返回 `chapters_preview`，严格零数据库/文件/网络写入。中途重启后用 `work status --run <R>`（或 `work status` 列出本标包运行）查看 `accepted_part_ids`/`missing_part_ids`/`current_part`，再 `prepare --run` 续领未交片。
+- 收据与回读：宿主提交写独立任务收据（SQLite `workbench_commands` + `02_work/<lot>/agent_work/<run>/receipts/*.json` 落盘并回读校验摘要），**新增 `llm_invocation_logs` 恒为 0**。`finish` 发布到 `tender_chapter_map` 后可用 `work status --run`（`chapters`/`chapter_map`）或 `tender view`（`chapter_map`；未完成条款拆标时可能带待核告警退出码 `5`，属非阻断告警）回读章节清单；后续招标范围人工确认仍需自然人执行，宿主不得自签。
+
 ## 3. 全局选项位置、统一信封与退出码
 
-- **全局选项必须写在子命令之前**：用法骨架为 “tw --root <dir> --json [--dry-run] [--summary] [--fields ...] <子命令>”；全局选项写在子命令之后视为错误。
+- **全局选项必须写在子命令之前**：用法骨架为 “tw --root <dir> --json [--engine agent|api] [--dry-run] [--idempotency-key K] [--out F] [--summary] [--fields ...] <子命令>”；`--engine` 默认 `agent`；全局选项写在子命令之后视为错误。
 - 固定加 `--json`：stdout 只输出单个合法 JSON 信封，进度、心跳、告警全部走 stderr。
 - `--summary` 折叠 `rows/requirements/items/findings/blocks/chapters` 等大数组至最多 10 条并保留计数与门禁；`--fields a,b,c` 做顶层或一层点路径字段投影；`--dry-run` 用于写命令预演，严禁提交数据库或写盘。
 - 长任务（拆标、原厂核验、偏离草拟、大纲、章节起草、体检、RAG 重建、断点续拆）加 `--wait`；`--timeout 0` 表示按命令自适应。通用参数还有 `--idempotency-key`、`--bypass-cache`、`--out`（同目录临时文件→`fsync`→格式校验→原子替换）。

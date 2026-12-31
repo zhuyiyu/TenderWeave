@@ -37,6 +37,13 @@ verify_draft verify_tender verify_vendors workbench_get workbench_task_get
 - 参数中不得传宿主机绝对路径来绕过登记边界（工具 Schema 不含 `host_path` 或 `absolute_path` 参数），也不得借参数越出已授权的项目/标包范围。唯一含文件上传参数的投影工具 `draft_replace_chapter` 在 `payload` 中通过 `file_base64`（Base64 文件内容）与 `filename` 接收文件，`filename` 必须以 `.docx` 结尾（拒绝 `.docm` 含宏文件），另需在 `payload` 提供 `module_id`。
 - `pack_resource` 资源只接收 URI 模板参数 `pack_id` 与 `version`（不要求 `project_id`/`lot_id`）。请求体里自行夹带的身份、审批人或 `can_approve` 字段不构成授权。
 
+## 零 API 引擎与本地 `work` 任务包边界
+
+- CLI 默认全局选项 `--engine agent`（零 API 宿主驱动，位于子命令之前）：硬阻断模型/视觉/嵌入/重排/远程解析出站（预置 `TW_MODEL_*` 也不偷跑），宿主执行以独立任务收据记账，不新增 `llm_invocation_logs`。显式 `--engine api` 才走原模型 API 路径。未接入的旧语义命令在 `agent` 下返回 `AGENT_COMMAND_UNSUPPORTED`（退出码 `2`），绝不自动切付费 API。
+- `work.prepare` / `work.status` / `work.apply` / `work.finish` 在 `ActionRegistry` 中标记 `supported_engines`（含 `agent`）且 `transport="cli_only"`，**不投影为 MCP 工具**，上文 41 个工具的 `list_tools` 集合保持不变。默认 `agent` 引擎启动的 `tw mcp` 同样受零模型出站约束保护。
+- MCP 未投影 `work` 动作（或权限不足）时，宿主直接改用本地 CLI `--root` 跑同一任务包循环：`work prepare`（领取小包）→ 宿主生成 `tw.result/1` → `--dry-run work apply` 预验 → `work apply` 带稳定 `--idempotency-key` 提交 → `work prepare --run` 续取下一片 → `work finish` 全集发布 → `work status --run` 或 `tender view` 回读；交接走受控本地 JSON 文件或 stdin/stdout，不把正文塞进命令行，也不依赖 MCP 服务身份。
+- 幂等、续做与拒发规则与 `tw-cli` 一致：同键同文重放 `idempotent_replay=true` 不增版本，同键异文/跨标包/旧 `epoch` 或错 `input_digest`/快照漂移/缺片均拒绝（退出码 `2`）且不发布；`--dry-run` 严格零写。MCP 服务身份 `actor_type="service"`、`can_approve=false`，不承担人工审批、确认或放行；招标范围确认等人类专属动作交 CLI/HTTP 人类会话。
+
 ## 权限、审批与网络门禁
 
 - **工具可见不等于可执行，更不等于可审批**：每次工具调用都要求非空认证主体 `operator`（缺失返回 `UNAUTHENTICATED`），随后强制以 `actor_type="service"`、`approver=None` 执行，并在返回数据中把 `can_approve` 递归强制为 `False`——包括本地启动的 stdio 会话。

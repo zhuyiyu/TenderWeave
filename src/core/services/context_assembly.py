@@ -172,6 +172,12 @@ def resolve_retrieval_settings(settings_or_router: Any | None) -> dict[str, Any]
         "top_k": DEFAULT_TOP_K,
         "outbound_policy": None,
     }
+    from core.services.outbound_http import active_engine
+
+    if active_engine() == "agent":
+        # Zero-API engine: retrieval and index rebuild are strictly local lexical,
+        # never remote embedding or rerank even when settings/env configure them.
+        return defaults
     if settings_or_router is None:
         return defaults
     fn = getattr(settings_or_router, "retrieval_runtime", None)

@@ -57,6 +57,7 @@ class ActionSpec:
     cli_only: bool = False
     sensitive_fields: tuple[str, ...] = ()
     catalog: ActionCatalog = "v1.6"
+    supported_engines: tuple[str, ...] = ("api",)
 
     def __post_init__(self) -> None:
         if self.cli_only and self.transport != "cli_only":
@@ -135,6 +136,7 @@ class ActionRegistry:
                         "sensitive_fields": list(spec.sensitive_fields),
                         "transport": spec.transport,
                         "catalog": spec.catalog,
+                        "supported_engines": list(spec.supported_engines),
                     },
                 }
             )
@@ -156,6 +158,7 @@ class ActionRegistry:
                 "sensitive_fields": list(spec.sensitive_fields),
                 "transport": spec.transport,
                 "catalog": spec.catalog,
+                "supported_engines": list(spec.supported_engines),
             }
             for spec in self.list_specs()
         ]
@@ -253,6 +256,7 @@ def _spec(
     cli_only: bool = False,
     sensitive_fields: tuple[str, ...] = (),
     catalog: ActionCatalog = "v1.6",
+    supported_engines: tuple[str, ...] = ("api",),
 ) -> ActionSpec:
     return ActionSpec(
         action_id=action_id,
@@ -275,6 +279,7 @@ def _spec(
         cli_only=cli_only,
         sensitive_fields=tuple(sensitive_fields),
         catalog=catalog,
+        supported_engines=tuple(supported_engines),
     )
 
 
@@ -484,6 +489,20 @@ def default_registry() -> ActionRegistry:
                 "bidders",
             ),
         ),
+        _spec("work.prepare", "领取/预演 Agent 任务包", "lot.mutate", None, None,
+              ("work", "prepare"), transport="cli_only", cli_only=True, read_only=False,
+              privacy="sensitive_no_persist", persist=False, supported_engines=("agent", "api"),
+              sensitive_fields=("text", "sources", "packet")),
+        _spec("work.status", "查询 Agent 任务包进度与回读", "lot.read", None, None,
+              ("work", "status"), transport="cli_only", cli_only=True, read_only=True,
+              supported_engines=("agent", "api")),
+        _spec("work.apply", "预验/提交宿主候选分片", "lot.mutate", None, None,
+              ("work", "apply"), transport="cli_only", cli_only=True, read_only=False,
+              privacy="sensitive_no_persist", persist=False, supported_engines=("agent", "api"),
+              sensitive_fields=("items", "chapter")),
+        _spec("work.finish", "核全集并发布领域结果", "lot.mutate", None, None,
+              ("work", "finish"), transport="cli_only", cli_only=True, read_only=False,
+              supported_engines=("agent", "api")),
     ]
     for spec in specs:
         registry.register(spec)
@@ -549,6 +568,33 @@ def phase1_registry() -> ActionRegistry:
         register_phase1_actions(registry)
         _PHASE1 = registry
     return _PHASE1
+
+
+# Deterministic local commands that never invoke remote inference in agent mode
+# (context_assembly forces lexical-only retrieval when active_engine() == "agent").
+AGENT_LOCAL_CLI_PATHS: frozenset[tuple[str, ...]] = frozenset({
+    ("actions", "manifest"),
+    ("lot", "create"), ("lot", "list"),
+    ("pack", "describe"), ("pack", "list"),
+    ("project", "create"), ("project", "dashboard"), ("project", "list"), ("project", "show"),
+    ("rag", "reindex"), ("rag", "search"), ("rag", "status"),
+    ("settings", "cache-stats"), ("settings", "models"), ("settings", "show"),
+    ("source", "register"), ("source", "search"),
+    ("tender", "intake"), ("tender", "list"), ("tender", "verify"), ("tender", "view"),
+    ("vendors", "audit-batch"), ("vendors", "list"), ("vendors", "reconcile"), ("vendors", "verify-report"),
+    ("workbench", "dashboard"), ("workbench", "get"), ("workbench", "task"),
+})
+
+
+def supports_agent_engine(cli_path: tuple[str, ...]) -> bool:
+    """Return whether a CLI command path is integrated for the zero-API agent engine."""
+    path = tuple(cli_path)
+    if not path:
+        return False
+    if path[0] in {"work", "auth", "mcp", "serve"} or path in AGENT_LOCAL_CLI_PATHS:
+        return True
+    spec = resolve_cli_action(path)
+    return spec is not None and "agent" in spec.supported_engines
 
 
 def resolve_cli_action(cli_path: tuple[str, ...]) -> ActionSpec | None:
