@@ -1,15 +1,18 @@
 # Third-Party Notices
 
-TenderWeave（织标）v1.0.0 is released under the MIT License (see `LICENSE`). The following third-party software remains governed by its respective license.
+TenderWeave（织标）v1.0.1 is released under the Apache License 2.0 (Apache-2.0, see `LICENSE`). The following third-party software remains governed by its respective license.
 
 ## Python runtime dependencies
 
-The default runtime dependency set (22 direct dependencies; locked in `uv.lock`, all sourced from public PyPI) uses permissive or weak-copyleft licenses only: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, PSF-2.0, and Unlicense. No AGPL, GPL, SSPL, or unknown-license package is required by the default installation.
+The default runtime dependency set (22 direct dependencies; locked in `uv.lock`, all sourced from public PyPI) uses permissive or weak-copyleft licenses only: Apache-2.0, BSD-2-Clause, BSD-3-Clause, CNRI-Python (via `regex`, licensed `Apache-2.0 AND CNRI-Python`), ISC, MIT, MIT-0 (`cffi`), MIT-CMU (`pillow`), MPL-2.0, PSF-2.0, and Unlicense. No AGPL, GPL, SSPL, or unknown-license package is required by the default installation.
 
 Specific notices:
 
 - `certifi` — Mozilla Public License 2.0 (MPL-2.0), bundled CA trust store.
-- `orjson` — Mozilla Public License 2.0 (MPL-2.0); upstream may offer MPL-2.0 / Apache-2.0 / MIT options, and installed package metadata resolves to MPL-2.0 (used by pydantic).
+- `regex` — `Apache-2.0 AND CNRI-Python` (used by tiktoken).
+- `pillow` — MIT-CMU (image sanitization).
+- `cffi` — MIT-0 (used by cryptography).
+- `orjson` — `MPL-2.0 AND (Apache-2.0 OR MIT)`; installed package metadata declares this license expression (used by langgraph-sdk, langsmith, and optional langgraph-checkpoint-postgres).
 - `defusedxml` — Python Software Foundation License 2.0 (PSF-2.0).
 - `typing-extensions` — Python Software Foundation License 2.0 (PSF-2.0).
 - `email-validator` — The Unlicense.

@@ -1,8 +1,8 @@
-# TenderWeave（织标）v1.0.0
+# TenderWeave（织标）v1.0.1
 
 TenderWeave（织标）是面向招投标与文档审核场景的开源 **Skill + CLI 工作台底座**：以可验证的 Python 领域内核和本地优先 SQLite 存储为基础，通过 `tw` 命令行、可选 MCP 与 7 个可分发 Agent Skill，把招标拆解、厂商与选型备料、偏离表与点对点应答、分章撰写与证明材料、投标体检与独立复审串成可审计、可回读、人工拍板的完整工作流。
 
-本仓库是 v1.0.0 的 **Skill + CLI 最小发行集**：不包含旧 Web 前端、Node Sidecar、内部评测与历史文档，只保留运行所需的领域内核、CLI/MCP/API 接口、Pack 与活跃 Skill。
+本仓库是 v1.0.1 的 **Skill + CLI 最小发行集**：不包含旧 Web 前端、Node Sidecar、内部评测与历史文档，只保留运行所需的领域内核、CLI/MCP/API 接口、Pack 与活跃 Skill。
 
 ## 核心特性
 
@@ -28,14 +28,14 @@ TenderWeave（织标）是面向招投标与文档审核场景的开源 **Skill 
 
 ### 从 Release Wheel 安装（推荐）
 
-从 GitHub Release 下载 `general_agent_workflow-1.0.0-py3-none-any.whl`，在全新虚拟环境中安装：
+从 GitHub Release 下载 `general_agent_workflow-1.0.1-py3-none-any.whl`，在全新虚拟环境中安装：
 
 ```bash
 # Linux
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install ./general_agent_workflow-1.0.0-py3-none-any.whl
+python -m pip install ./general_agent_workflow-1.0.1-py3-none-any.whl
 ```
 
 ```powershell
@@ -43,7 +43,7 @@ python -m pip install ./general_agent_workflow-1.0.0-py3-none-any.whl
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install .\general_agent_workflow-1.0.0-py3-none-any.whl
+python -m pip install .\general_agent_workflow-1.0.1-py3-none-any.whl
 ```
 
 ### 从源码安装
@@ -65,8 +65,8 @@ python -m pip install ".[oidc]"       # OIDC 身份提供方
 ### 安装校验
 
 ```bash
-tw --version          # 织标工作台 · TenderWeave 1.0.0
-gaw --version         # general-agent-workflow 1.0.0（兼容入口）
+tw --version          # 织标工作台 · TenderWeave 1.0.1
+gaw --version         # general-agent-workflow 1.0.1（兼容入口）
 tw --root ./projects --json pack list
 ```
 
@@ -165,8 +165,8 @@ Windows PowerShell 使用 `$env:GAW_MODEL_BASE_URL = "..."` 设置同名变量�
 
 ```text
 .
-├── README.md                  # 本文件：v1.0.0 开源首页与快速上手
-├── LICENSE                    # MIT License
+├── README.md                  # 本文件：v1.0.1 开源首页与快速上手
+├── LICENSE                    # Apache License 2.0
 ├── THIRD_PARTY_NOTICES.md     # 第三方依赖许可与声明
 ├── pyproject.toml             # 构建、依赖、tw/gaw 入口与工具配置
 ├── uv.lock                    # 锁定依赖（全部来自公开 PyPI）
@@ -183,10 +183,10 @@ Windows PowerShell 使用 `$env:GAW_MODEL_BASE_URL = "..."` 设置同名变量�
 
 ## 兼容性说明
 
-- `tw` 是 v1.0.0 主命令入口；`gaw` 为兼容入口，已有脚本可继续使用。
-- 发行包名仍为 `general-agent-workflow`，Wheel 文件名 `general_agent_workflow-1.0.0-py3-none-any.whl`；环境变量沿用 `GAW_*` 前缀，Skill 目录沿用 `gaw-*` 命名，便于与既有宿主配置兼容。
+- `tw` 是 v1.0.1 主命令入口；`gaw` 为兼容入口，已有脚本可继续使用。
+- 发行包名仍为 `general-agent-workflow`，Wheel 文件名 `general_agent_workflow-1.0.1-py3-none-any.whl`；环境变量沿用 `GAW_*` 前缀，Skill 目录沿用 `gaw-*` 命名，便于与既有宿主配置兼容。
 - 本发行集不包含旧 Web 前端、Node Sidecar、内部评测语料与历史文档；`tw serve` 以 API-only 模式运行。
 
 ## 许可证
 
-本项目采用 **MIT License**，详见 [`LICENSE`](LICENSE)。第三方依赖许可与声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+本项目采用 **Apache-2.0** 许可证（Apache License 2.0），详见 [`LICENSE`](LICENSE)。第三方依赖许可与声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。

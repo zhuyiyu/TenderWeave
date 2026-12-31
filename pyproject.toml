@@ -1,9 +1,9 @@
 [project]
 name = "general-agent-workflow"
-version = "1.0.0"
+version = "1.0.1"
 description = "TenderWeave (织标) — Skill + CLI bidding workbench foundation"
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.12"
 dependencies = [

@@ -185,7 +185,7 @@ def main(
             try:
                 installed = package_version("general-agent-workflow")
             except PackageNotFoundError:
-                installed = "1.0.0"
+                installed = "1.0.1"
         if _is_tw_invocation(ctx):
             console.print(f"{TW_BRAND} {installed}")
         else:

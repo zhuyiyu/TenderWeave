@@ -1,6 +1,6 @@
-# TenderWeave（织标）v1.0.0 可分发 Skills
+# TenderWeave（织标）v1.0.1 可分发 Skills
 
-本目录包含 TenderWeave（织标）v1.0.0 公开发行的 7 个活跃 Skill。目录名与 frontmatter `name` 沿用 `gaw-*` 标识，以保持宿主 Agent 的发现方式与已安装工件兼容；命令示例统一以 `tw` 为主入口，`gaw` 为兼容入口，参数与 JSON 输出信封一致。
+本目录包含 TenderWeave（织标）v1.0.1 公开发行的 7 个活跃 Skill。目录名与 frontmatter `name` 沿用 `gaw-*` 标识，以保持宿主 Agent 的发现方式与已安装工件兼容；命令示例统一以 `tw` 为主入口，`gaw` 为兼容入口，参数与 JSON 输出信封一致。
 
 ## 发行清单（7 个）
 

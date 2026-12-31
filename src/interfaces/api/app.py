@@ -89,7 +89,7 @@ def create_app(config: ApiConfig | None = None, core: CoreService | None = None)
             "织标工作台（TenderWeave）是面向投标与文档审核场景的 Agent-Native 工作台，"
             "覆盖招标拆标、原厂备料与回稿、偏离表协同、技术标编写合稿、标书体检与 AI 副驾驶等受控 API。"
         ),
-        version="1.0.0",
+        version="1.0.1",
         docs_url="/docs" if cfg.token else None,
         redoc_url=None,
         openapi_url="/openapi.json" if cfg.token else None,
@@ -177,7 +177,7 @@ def create_app(config: ApiConfig | None = None, core: CoreService | None = None)
             return FileResponse(index, media_type="text/html")
         return {
             "name": "general-agent-workflow",
-            "version": "1.0.0",
+            "version": "1.0.1",
             "status": "api-only",
             "docs": "/docs" if cfg.token else None,
         }
