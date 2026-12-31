@@ -314,6 +314,21 @@ class GapService:
             (scope.project_id, scope.lot_id, candidate["gap_id"], candidate["dedup_key"]),
         ).fetchone()
         if existing is not None:
+            if str(existing["status"]) == "superseded":
+                before = _gap_view(existing)
+                conn.execute(
+                    "UPDATE gap_questions SET status='open',title=?,question=?,block_id=?,"
+                    "target_snippet=?,version=version+1,updated_by=?,updated_at=? "
+                    "WHERE project_id=? AND lot_id=? AND gap_id=?",
+                    (candidate["title"], candidate["question"], candidate["block_id"],
+                     candidate["target_snippet"], actor.operator, iso(),
+                     scope.project_id, scope.lot_id, existing["gap_id"]))
+                row = conn.execute(
+                    "SELECT * FROM gap_questions WHERE project_id=? AND lot_id=? AND gap_id=?",
+                    (scope.project_id, scope.lot_id, existing["gap_id"])).fetchone()
+                self._append_event(conn, scope, actor, str(existing["gap_id"]), "synced",
+                                   operation_key, before, _gap_view(row))
+                return row, False
             return existing, False
         conn.execute(
             "INSERT INTO gap_questions(project_id,lot_id,gap_id,dedup_key,category,severity,"
@@ -1229,6 +1244,9 @@ class GapService:
         gap_ids = list(getattr(body, "gap_ids", None) or [])
         module_ids = list(getattr(body, "module_ids", None) or [])
         mode = str(getattr(body, "mode", "auto") or "auto")
+        from core.services.outbound_http import active_engine
+        if active_engine() == "agent" and mode != "deterministic_only":
+            raise InvalidInputError("零 API（默认 agent）模式下请用 gaps apply --mode deterministic_only，或用 tw work --kind gaps.fuse 融合已答缺口（--engine api 保留原模型融合）", code="AGENT_GAPS_USE_FUSE_WORK", field="mode")
         request = {"expected_document_revision": expected_rev, "gap_ids": gap_ids,
                    "module_ids": module_ids, "mode": mode, "operation_key": operation_key}
 
@@ -1909,6 +1927,59 @@ class GapService:
                                {"file": str(path), "decisions": decisions}, result)
             return result
 
+    def write_agent_blocks_tx(self, conn: Any, scope: Scope, actor: ActorContext, module_id: str, blocks: list[dict[str, Any]]) -> dict[str, Any]:
+        """Persist module editor blocks inside caller transaction, preserving human locks and metadata."""
+        from core.services.workbench.artifacts import V11Artifacts, build_docx
+        from core.services.workbench.editor import _inherit_editor_metadata
+        from core.services.workbench.slice3 import _placeholder_entries_from_blocks
+        from core.storage.db import ProjectPaths
+        latest = conn.execute("SELECT * FROM editor_documents WHERE project_id=? AND lot_id=? AND target_kind='module' AND target_id=? ORDER BY revision DESC LIMIT 1", (scope.project_id, scope.lot_id, module_id)).fetchone()
+        module = conn.execute("SELECT m.*,r.title,r.outline_meta_json,r.source_refs_json FROM document_modules m JOIN document_module_revisions r ON r.project_id=m.project_id AND r.lot_id=m.lot_id AND r.module_id=m.module_id AND r.revision=m.current_revision WHERE m.project_id=? AND m.lot_id=? AND m.module_id=?", (scope.project_id, scope.lot_id, module_id)).fetchone()
+        if module is None:
+            raise NotFoundError("目标章节不存在", field="module_id")
+        inline = _placeholder_entries_from_blocks(blocks, module_id=module_id)
+        body_links, composition = _inherit_editor_metadata(conn, scope, "module", module_id, (int(latest["revision"]) if latest is not None else 0), blocks)
+        data = build_docx(str(module["title"] or "章节"), blocks, kind="module", inline_placeholders=inline, attachment_bindings=composition.get("bindings") or [], image_loader=lambda artifact_id: self.core.artifacts.read_artifact(scope, artifact_id, actor))
+        art = V11Artifacts(self.core).persist(scope, actor, ProjectPaths.for_project(self.core.projects_root, scope.project_id), conn, data, name=f"{module['title'] or '章节'}.docx")
+        new_ed_rev, new_mod_rev = (int(latest["revision"]) if latest is not None else 0) + 1, int(module["current_revision"]) + 1
+        conn.execute("INSERT INTO editor_documents(project_id,lot_id,target_kind,target_id,revision,artifact_id,blocks_json,body_links_json,composition_json,risk_json,inline_placeholders_json,human_locked_blocks_json,operator,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (scope.project_id, scope.lot_id, "module", module_id, new_ed_rev, art["artifact_id"], json_dump(blocks), json_dump(body_links), json_dump(composition), latest["risk_json"] if latest is not None else "[]", json_dump(inline), latest["human_locked_blocks_json"] if latest is not None else "[]", actor.operator, iso()))
+        conn.execute("UPDATE document_modules SET current_revision=?,state='ready' WHERE project_id=? AND lot_id=? AND module_id=?", (new_mod_rev, scope.project_id, scope.lot_id, module_id))
+        conn.execute("INSERT INTO document_module_revisions(project_id,lot_id,module_id,revision,title,state,artifact_id,source_refs_json,blocks_index_json,outline_meta_json,editor_document_revision,operator,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (scope.project_id, scope.lot_id, module_id, new_mod_rev, str(module["title"] or "章节"), "ready", art["artifact_id"], module["source_refs_json"], json_dump(blocks), module["outline_meta_json"], new_ed_rev, actor.operator, iso()))
+        doc_rev = self.repo.bump(conn, scope, "document_revision")
+        return {"editor_revision": new_ed_rev, "module_revision": new_mod_rev, "document_revision": doc_rev, "artifact_id": art["artifact_id"]}
+    def apply_agent_fusions_tx(self, conn: Any, scope: Scope, actor: ActorContext, staged: list[dict[str, Any]], *, expected_document_revision: int, operation_key: str) -> dict[str, Any]:
+        """Apply already-converged host gap fusions for answered gaps only, in a short transaction."""
+        state_rev = int(self.repo.state(conn, scope)["document_revision"])
+        if state_rev != int(expected_document_revision):
+            raise StaleRevisionError("文档已更新，请刷新后重试", details={"current_document_revision": state_rev})
+        applied_ids, updated_modules, all_diffs = [], [], []
+        for item in staged:
+            mid, before_blocks, after_blocks = str(item["module_id"]), item["before_blocks"], item["after_blocks"]
+            cur_by_id = {str(r["gap_id"]): r for r in conn.execute("SELECT * FROM gap_questions WHERE project_id=? AND lot_id=? AND module_id=? AND status='answered'", (scope.project_id, scope.lot_id, mid)).fetchall()}
+            for g in item["gaps"]:
+                row = cur_by_id.get(str(g["gap_id"]))
+                if row is None or int(row["version"]) != int(g["version"]):
+                    raise StaleRevisionError("缺口回答状态已变化，请刷新后重试", details={"gap_id": str(g["gap_id"])})
+            applied_for_module = [{**dict(cur_by_id[str(g["gap_id"])]), "block_id": str(cur_by_id[str(g["gap_id"])]["block_id"])} for g in item["gaps"]]
+            unresolved = [dict(r) for r in conn.execute("SELECT * FROM gap_questions WHERE project_id=? AND lot_id=? AND module_id=? AND status IN ('open','deferred_placeholder')", (scope.project_id, scope.lot_id, mid)).fetchall()]
+            report = self.verify_gap_apply_convergence(before_blocks, after_blocks, applied_for_module, unresolved, module_id=mid)
+            if not report["ok"]:
+                raise InvalidInputError("决策注入未通过收敛校验，已中止落盘", code="GAP_APPLY_CONVERGENCE_FAILED", details=report)
+            changed = len(before_blocks) != len(after_blocks) or any(str(b.get("text") or "") != str(c.get("text") or "") for b, c in zip(before_blocks, after_blocks, strict=False))
+            doc_rev_now = int(self.write_agent_blocks_tx(conn, scope, actor, mid, after_blocks)["document_revision"]) if changed else state_rev
+            if changed:
+                updated_modules.append(mid)
+            all_diffs.extend(report.get("block_diffs") or [])
+            for row in applied_for_module:
+                gid = str(row["gap_id"])
+                cursor = conn.execute("UPDATE gap_questions SET status='applied',block_id=?,applied_document_revision=?,version=version+1,updated_by=?,updated_at=? WHERE project_id=? AND lot_id=? AND gap_id=? AND status='answered' AND version=?", (str(row["block_id"]), doc_rev_now, actor.operator, iso(), scope.project_id, scope.lot_id, gid, int(row["version"])))
+                if int(getattr(cursor, "rowcount", 0) or 0) != 1:
+                    raise StaleRevisionError("缺口回答状态已变化，请刷新后重试", details={"gap_id": gid})
+                after_row = conn.execute("SELECT * FROM gap_questions WHERE project_id=? AND lot_id=? AND gap_id=?", (scope.project_id, scope.lot_id, gid)).fetchone()
+                self._append_event(conn, scope, actor, gid, "applied", operation_key, _gap_view(row), _gap_view(after_row))
+                applied_ids.append(gid)
+        deferred_ids = sorted(str(r["gap_id"]) for r in conn.execute("SELECT gap_id FROM gap_questions WHERE project_id=? AND lot_id=? AND status IN ('open','deferred_placeholder')", (scope.project_id, scope.lot_id)).fetchall())
+        return {"document_revision": int(self.repo.state(conn, scope)["document_revision"]), "applied_gap_ids": applied_ids, "deferred_gap_ids": deferred_ids, "updated_modules": updated_modules, "convergence_report": {"ok": True, "checks": {"absorption": True, "numeric_zero_drift": True, "unrelated_blocks_unchanged": True, "unresolved_kept": True}, "failures": [], "block_diffs": all_diffs}, "block_diffs": all_diffs, "invocation_log_ids": []}
     def rollback_gap_apply(self, scope: Scope, actor: ActorContext, event_id: str) -> dict[str, Any]:
         self._require_human(actor)
         with self.repo.transaction(scope, actor) as (paths, conn, _repo):

@@ -77,9 +77,10 @@ def _ensure_domains() -> None:
         return
     _DOMAINS_READY = True
     from core.services.workbench.deviation import agent as _deviation_agent
+    from core.services.workbench.slice3 import agent as _slice3_agent
     from core.services.workbench.tender import agent as _tender_agent
     from core.services.workbench.vendor_parts import agent as _vendor_agent
-    _ = (_tender_agent, _vendor_agent, _deviation_agent)
+    _ = (_tender_agent, _vendor_agent, _deviation_agent, _slice3_agent)
 
 def supported_kinds() -> list[str]:
     _ensure_domains()
@@ -238,6 +239,8 @@ def _load_source(conn: Any, paths: ProjectPaths, scope: Scope, file: Path | None
     assert file is not None
     fp = file.expanduser()
     allowed = {".docx"} if kind == "tender.map" else ({".docx", ".xlsx"} if kind == "deviation.vendor_diff" else {".docx", ".docm", ".pdf", ".txt", ".md"})
+    if kind in {"outline.plan", "draft.blocks", "draft.rewrite", "draft.rubric", "gaps.fuse"}:
+        allowed = {".json", ".docx", ".pdf", ".txt", ".md"}
     if fp.is_symlink() or not fp.is_file() or fp.suffix.lower() not in allowed:
         raise InvalidInputError(f"--file 须为存在的非符号链接常规文件（支持：{', '.join(sorted(allowed))}）", field="file")
     return fp.name, fp.read_bytes(), None
@@ -414,7 +417,7 @@ def apply_work(projects_root: Path, scope: Scope, actor: ActorContext, *, result
         if not result.get("input_digest") or result["input_digest"] != meta["input_digest"]:
             raise StaleRevisionError("input_digest 与派发分片不匹配（错片/错标包/旧片拒收）", details={"reason": "input_digest_mismatch", "part": part_id})
         dom = DOMAINS[m["kind"]]
-        body = {k: result.get(k) for k in ("items", "skipped", "unread", "epoch", "input_digest", "requirements", "diff", "timeline", "candidates", "gaps", "matches", "rows", "table_mode", "force_row_by_row", "bidder_role", "out_name", "table_responses", "row_coverage")}
+        body = {k: result.get(k) for k in ("items", "skipped", "unread", "epoch", "input_digest", "requirements", "diff", "timeline", "candidates", "gaps", "matches", "rows", "table_mode", "force_row_by_row", "bidder_role", "out_name", "table_responses", "row_coverage", "nodes", "blocks", "rewrites", "proof")}
         cdig = digest({"run": run_id, "part": part_id, "body": body})
         ikey = idempotency_key or f"auto:{run_id}:{part_id}:{cdig}"
         req_obj = {"action": "work.apply", "run": run_id, "part": part_id, "candidate_digest": cdig}

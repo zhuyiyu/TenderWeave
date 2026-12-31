@@ -119,6 +119,9 @@ class RubricAuditService:
 
     def audit_module(self, scope: Scope, actor: ActorContext, module_id: str, *,
                      max_rounds: int = 2, operation_key: str | None = None) -> dict[str, Any]:
+        from core.services.outbound_http import active_engine
+        if active_engine() == "agent":
+            raise InvalidInputError("零 API（默认 agent）模式下请用 tw work --kind draft.rubric 复核评分覆盖（原模型路径请显式 --engine api）", code="AGENT_RUBRIC_USE_WORK")
         max_rounds = self._validate_rounds(max_rounds)
         with self.repo.open(scope, actor) as (_paths, conn, _repo):
             module = conn.execute(
@@ -259,6 +262,23 @@ class RubricAuditService:
             "exit_code": 5 if quality_gate == "warn" else 0,
         }
 
+    def save_agent_audit(self, conn: Any, scope: Scope, actor: ActorContext, module_id: str, checklist: list[dict[str, Any]], *, coverage: list[dict[str, Any]] | None = None, max_rounds: int = 2) -> dict[str, Any]:
+        """Persist a host-reviewed zero-API checklist into rubric_audit_runs on caller's transaction."""
+        max_rounds = self._validate_rounds(max_rounds)
+        editor = conn.execute("SELECT revision FROM editor_documents WHERE project_id=? AND lot_id=? AND target_kind='module' AND target_id=? ORDER BY revision DESC LIMIT 1", (scope.project_id, scope.lot_id, module_id)).fetchone()
+        document_revision = int(editor["revision"]) if editor is not None else 0
+        by_criterion = {str(item.get("criterion_id")): item for item in checklist if isinstance(item, dict)}
+        clean = []
+        for criterion in _CRITERIA:
+            item = by_criterion.get(criterion) or {}
+            status = str(item.get("status") or "missing")
+            clean.append({"criterion_id": criterion, "status": status if status in {"pass", "shallow", "missing"} else "missing", "block_id": item.get("block_id"), "scoring_ref": item.get("scoring_ref"), "finding": str(item.get("finding") or "")[:500], "strengthen_hint": str(item.get("strengthen_hint") or "")[:500]})
+        unresolved = [item for item in clean if item["status"] in {"shallow", "missing"}]
+        previous = conn.execute("SELECT MAX(round_no) AS max_round FROM rubric_audit_runs WHERE project_id=? AND lot_id=? AND module_id=? AND document_revision=?", (scope.project_id, scope.lot_id, module_id, document_revision)).fetchone()
+        round_no = min(2, max(1, (int(previous["max_round"] or 0) if previous is not None else 0) + 1))
+        circuit, quality_gate, audit_id = bool(unresolved) and round_no >= max_rounds, "pass" if not unresolved else "warn", new_id("RUB")
+        conn.execute("INSERT INTO rubric_audit_runs(org_id,project_id,lot_id,audit_id,module_id,document_revision,round_no,max_rounds,quality_gate,checklist_json,invocation_log_id,circuit_breaker_tripped,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (str(getattr(scope, "org_id", "default") or "default"), scope.project_id, scope.lot_id, audit_id, module_id, document_revision, round_no, max_rounds, quality_gate, json_dump(clean), None, 1 if circuit else 0, actor.operator, iso()))
+        return {"audit_id": audit_id, "module_id": module_id, "document_revision": document_revision, "round_no": round_no, "max_rounds": max_rounds, "quality_gate": quality_gate, "checklist": clean, "coverage": coverage or [], "circuit_breaker_tripped": circuit, "invocation_log_ids": [], "generation_mode": "agent"}
     def audit_core_modules(self, scope: Scope, actor: ActorContext, *,
                            module_ids: list[str] | None = None,
                            max_rounds: int = 2) -> dict[str, Any]:

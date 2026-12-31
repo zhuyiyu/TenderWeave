@@ -3,9 +3,23 @@
 from __future__ import annotations
 
 from typing import Any
-from core.errors import InvalidStateError
+from core.errors import InvalidInputError, InvalidStateError
 from core.models import ActorContext, Scope
-from core.services.workbench.repository import json_load
+from core.services.workbench.repository import StaleRevisionError, digest, iso, json_dump, json_load
+
+
+_OUTLINE_LOCK_CMD = "outline.lock.state"
+
+
+def _agent_use_work(code: str, msg: str) -> None:
+    from core.services.outbound_http import active_engine
+    if active_engine() == "agent":
+        raise InvalidInputError(msg, code=code)
+
+
+def outline_lock_state(conn: Any, scope: Scope) -> dict[str, Any]:
+    row = conn.execute("SELECT receipt_json FROM workbench_commands WHERE project_id=? AND lot_id=? AND command=? AND operation_key='active' LIMIT 1", (scope.project_id, scope.lot_id, _OUTLINE_LOCK_CMD)).fetchone()
+    return json_load(row["receipt_json"], {}) if row is not None else {"locked": False}
 
 
 class EditingMixin:
@@ -15,12 +29,27 @@ class EditingMixin:
     repo: Any
 
     def outline_view(self, scope: Scope, actor: ActorContext) -> dict[str, Any]:
-        return self.assembly.outline_view(scope, actor)
+        view = self.assembly.outline_view(scope, actor)
+        with self.repo.open_readonly(scope, actor) as (_, conn, _):
+            lock = outline_lock_state(conn, scope)
+        return {**view, "locked": bool(lock.get("locked")), "locked_by": lock.get("locked_by"), "locked_at": lock.get("locked_at")}
+
+    def lock_outline(self, scope: Scope, actor: ActorContext, *, locked: bool = True) -> dict[str, Any]:
+        with self.repo.transaction(scope, actor) as (_, conn, _):
+            rev = int(self.repo.state(conn, scope)["outline_revision"])
+            rec = {"locked": bool(locked), "locked_by": actor.operator, "locked_at": iso(), "outline_revision": rev}
+            conn.execute("INSERT INTO workbench_commands(project_id,lot_id,actor_subject,command,operation_key,request_digest,receipt_json,task_id,created_at) VALUES(?,?,?,?,?,?,?,NULL,?) ON CONFLICT(project_id,lot_id,actor_subject,command,operation_key) DO UPDATE SET receipt_json=excluded.receipt_json,created_at=excluded.created_at", (scope.project_id, scope.lot_id, "outline_lock", _OUTLINE_LOCK_CMD, "active", digest(rec), json_dump(rec), iso()))
+        return {"ok": True, **rec, "revision": rev}
 
     def generate_outline(self, scope: Scope, actor: ActorContext, body) -> dict[str, Any]:
+        _agent_use_work("AGENT_OUTLINE_USE_WORK", "零 API（默认 agent）模式下请用 tw work --kind outline.plan 规划大纲（原模型批跑请显式 --engine api）")
         return self.assembly.generate_outline(scope, actor, body)
 
     def patch_outline(self, scope: Scope, actor: ActorContext, body) -> dict[str, Any]:
+        with self.repo.open(scope, actor) as (_, conn, _):
+            lock = outline_lock_state(conn, scope)
+        if lock.get("locked"):
+            raise InvalidStateError("大纲已锁定，请由自然人执行 outline lock --unlock 后再修改", code="HUMAN_LOCKED_CONFLICT", details=lock)
         return self.assembly.patch_outline(scope, actor, body)
 
     def _module_mapped_req_ids(self, scope: Scope, actor: ActorContext, module_id: str,
@@ -76,6 +105,7 @@ class EditingMixin:
 
     def draft_chapter(self, scope: Scope, actor: ActorContext, module_id: str, body) -> dict[str, Any]:
         from core.services.workbench.deviation.confirmation import require_answer_write_confirmation
+        _agent_use_work("AGENT_DRAFT_USE_WORK", "零 API（默认 agent）模式下请用 tw work --kind draft.blocks 撰写分章（原模型批跑请显式 --engine api）")
         request = self._chapter_request(body)
         req_ids = self._module_mapped_req_ids(scope, actor, module_id)
         domain = "commercial" if str(request.get("writing_mode") or getattr(body, "writing_mode", "")) == "commercial_draft" else None
@@ -97,11 +127,14 @@ class EditingMixin:
         prepared = None
         with self.repo.open(scope, actor) as (_, conn, _repo):
             row = conn.execute(
-                "SELECT blocks_json FROM editor_documents WHERE project_id=? AND lot_id=? "
+                "SELECT revision,blocks_json FROM editor_documents WHERE project_id=? AND lot_id=? "
                 "AND target_kind='module' AND target_id=? ORDER BY revision DESC LIMIT 1",
                 (scope.project_id, scope.lot_id, module_id),
             ).fetchone()
             existing_blocks = json_load(row["blocks_json"], []) if row is not None else []
+            live_doc_rev = int(row["revision"]) if row is not None else 0
+            state = self.repo.state(conn, scope)
+            mod_row = conn.execute("SELECT current_revision FROM document_modules WHERE project_id=? AND lot_id=? AND module_id=?", (scope.project_id, scope.lot_id, module_id)).fetchone()
             task = conn.execute(
                 "SELECT result_json FROM workbench_tasks WHERE project_id=? AND lot_id=? AND task_id=? "
                 "AND kind='chapter_draft'",
@@ -109,6 +142,9 @@ class EditingMixin:
             ).fetchone()
         candidate = json_load(task["result_json"], {}) if task is not None else {}
         candidate = candidate.get("chapter_candidate") or {}
+        cand_doc_rev = int(candidate.get("document_revision", -1))
+        if candidate and (candidate.get("module_revision") != (int(mod_row["current_revision"]) if mod_row is not None else 0) or candidate.get("baseline_revision") != int(state["baseline_revision"]) or candidate.get("outline_revision") != int(state["outline_revision"]) or not (cand_doc_rev in {0, 1} if live_doc_rev == 0 else cand_doc_rev == live_doc_rev)):
+            raise StaleRevisionError("起草候选已过期或目标已变化，请重新生成")
         blocking_count = int((candidate.get("rules") or {}).get("blocking_count") or 0)
         if any(str(block.get("text") or "").strip() for block in existing_blocks) or blocking_count:
             risk_summary = (
@@ -235,6 +271,7 @@ class EditingMixin:
         return self.assembly.save_editor(scope, actor, kind, target_id, body, blocks)
 
     def suggest_rewrite(self, scope: Scope, actor: ActorContext, kind: str, target_id: str, body) -> dict[str, Any]:
+        _agent_use_work("AGENT_REWRITE_USE_WORK", "零 API（默认 agent）模式下请用 tw work --kind draft.rewrite 改写局部块（原模型批跑请显式 --engine api）")
         return self.assembly.suggest_rewrite(scope, actor, kind, target_id, body)
 
     def suggestion(

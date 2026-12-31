@@ -265,11 +265,13 @@ def draft_import_edited(
             "lock_module": lock_module}]})
         return
     from core.services.workbench.deviation.confirmation import require_answer_write_confirmation
+    from core.services.workbench.slice3.agent import human_gate_actor
     service = rt.local()
-    require_answer_write_confirmation(service.workbench.repo, scope, rt.actor())
+    actor = human_gate_actor(service.workbench.repo, scope, rt.actor())
+    require_answer_write_confirmation(service.workbench.repo, scope, actor)
     filename, data = _read_file(file)
     payload = service.workbench.import_edited_module(
-        scope, rt.actor(), module, filename=filename, data=data, lock_module=lock_module)
+        scope, actor, module, filename=filename, data=data, lock_module=lock_module)
     _emit_payload(payload)
 
 
@@ -360,6 +362,32 @@ def _extract_rewrite_suggestion(payload: Mapping[str, Any]) -> tuple[str, int | 
                 document_revision = None
             return suggestion_id, document_revision
     return "", None
+
+
+@draft_app.command("apply")
+def draft_apply(
+    module: str = typer.Option(..., "--module", "--module-id"), task: str = typer.Option(..., "--task", "--task-id"),
+    confirm_replace: bool = typer.Option(False, "--confirm-replace"), reason: str | None = typer.Option(None, "--reason"),
+    project: str | None = typer.Option(None, "--project", "-p"), lot: str | None = typer.Option(None, "--lot", "-l"),
+) -> None:
+    reason_value = _validate_replace_reason(confirm_replace, reason)
+    rt = _rt()
+    rt.project_id, rt.lot_id = project, lot
+    scope = rt.scope()
+    if rt.server:
+        raise CliError("draft apply 仅支持 --root 本地模式", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+    from core.contracts.workbench_gaps import GapSyncBody
+    from core.services.workbench.slice3.agent import human_gate_actor
+    service = rt.local()
+    actor = human_gate_actor(service.workbench.repo, scope, rt.actor())
+    task_view = service.workbench.get_task(scope, actor, task)
+    cand = ((task_view.get("result") or {}).get("chapter_candidate") if isinstance(task_view.get("result"), dict) else None) or {}
+    if not isinstance(cand, dict) or not cand:
+        raise CliError("任务未包含可采纳的章节候选", code="NOT_FOUND", exit_code=EXIT_INPUT)
+    body = {"accept_blocking_for_edit": False, "expected_baseline_revision": int(cand.get("baseline_revision") or 0), "expected_outline_revision": int(cand.get("outline_revision") or 0), "expected_module_revision": int(cand.get("module_revision") or 1), "expected_document_revision": int(cand.get("document_revision") or 0), "operation_key": rt.operation_key()}
+    payload = _apply_with_replace_confirm(lambda candidate: service.workbench.apply_chapter(scope, actor, module, task, ChapterApplyBody.model_validate(candidate)), body=body, confirm_replace=confirm_replace, reason=reason_value)
+    gaps = service.workbench.sync_gaps(scope, actor, GapSyncBody.model_validate({"operation_key": f"{body['operation_key']}-gaps", "module_ids": [module]}))
+    _emit_payload({**payload, "task_id": task, "module_id": module, "gaps_sync": gaps})
 
 
 @draft_app.command("show")

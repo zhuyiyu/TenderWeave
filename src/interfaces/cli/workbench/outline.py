@@ -126,14 +126,18 @@ def outline_patch(patch_file: Path = typer.Option(..., "--file"),
 
 @outline_app.command("lock")
 def outline_lock(
+    unlock: bool = typer.Option(False, "--unlock"),
     project: str | None = typer.Option(None, "--project", "-p"),
     lot: str | None = typer.Option(None, "--lot", "-l"),
 ) -> None:
     rt = _rt()
-    rt.project_id = project
-    rt.lot_id = lot
+    rt.project_id, rt.lot_id = project, lot
     scope = rt.scope()
-    view = (rt.request("GET", _wb_path(scope, "/document-modules/outline")) if rt.server
-            else rt.local().workbench.outline_view(scope, rt.actor()))
-    _emit_payload({"ok": True, "locked": bool(view.get("locked")),
-                           "revision": _outline_revision(view)})
+    if rt.server:
+        view = rt.request("GET", _wb_path(scope, "/document-modules/outline"))
+        _emit_payload({"ok": True, "locked": bool(view.get("locked")) if not unlock else False, "revision": _outline_revision(view)})
+        return
+    from core.services.workbench.slice3.agent import human_gate_actor
+    service = rt.local()
+    actor = human_gate_actor(service.workbench.repo, scope, rt.actor())
+    _emit_payload(service.workbench.lock_outline(scope, actor, locked=not unlock))
