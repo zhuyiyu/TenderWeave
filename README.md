@@ -12,7 +12,7 @@ TenderWeave（织标）是面向招投标与文档审核场景的开源 **Skill 
 你正在为用户安装和配置 TenderWeave（织标）Skill + CLI 工作台。请严格按以下顺序执行，并在每一步完成后简要回报结果：
 
 1. 环境检测：识别当前操作系统（Linux / macOS / Windows），检查 Python 版本是否 >= 3.12、是否可用 uv 或 pip，以及 PDF 渲染工具 Poppler 是否已安装（pdftoppm、pdfinfo、pdftotext 是否在 PATH 中）。
-2. 隔离安装：创建独立虚拟环境（推荐 .venv），在其中安装最新 tenderweave Wheel（当前目录若有 tenderweave-1.0.1-py3-none-any.whl 则安装该文件，否则从官方 Release 获取最新版本）；不要安装到系统全局 Python。
+2. 隔离安装：创建独立虚拟环境（推荐 .venv），在其中安装最新 tenderweave Wheel（当前目录若有 tenderweave-1.0.1-py3-none-any.whl 则安装该文件，否则从 GitHub Release 或 Gitee Releases 国内镜像 https://gitee.com/xian-yi/TenderWeave/releases 获取最新版本）；不要安装到系统全局 Python。
 3. 挂载 Skill：从已安装 Wheel 的 site-packages/skills/ 或发行资产 skills/ 目录中，复制 tw-cli 与五个模块 Skill（tw-module-a-tender、tw-module-b-vendors、tw-module-c-deviation、tw-module-d-drafting、tw-module-e-review），以及可选的 tw-mcp，到当前宿主 Agent 对应的 Skills 目录，保留 SKILL.md 与 references/ 目录结构。
 4. 初始化工作区与配置：创建默认工作区目录（例如 ./projects），配置环境变量 TW_WORKSPACE_ROOT、TW_MODEL_BASE_URL、TW_MODEL_API_KEY、TW_MODEL_MAIN；需要 OCR 时再配置 TW_OCR_DOCLING_URL 或 TW_OCR_VISION_URL。不要把 API Key 写入仓库、Skill 文件或日志。
 5. 自检：激活虚拟环境后运行 tw --version 与 tw --root <工作区目录> --json pack list，确认版本可正常输出，且能列出 bidding 与 general 两个内置 Pack。
@@ -43,7 +43,10 @@ TenderWeave（织标）是面向招投标与文档审核场景的开源 **Skill 
 
 ### 从 Release Wheel 安装（推荐）
 
-从 GitHub Release 下载 `tenderweave-1.0.1-py3-none-any.whl`，在全新虚拟环境中安装：
+从 GitHub Release 或 Gitee Releases 国内镜像下载 `tenderweave-1.0.1-py3-none-any.whl`，在全新虚拟环境中安装：
+
+- GitHub Release：<https://github.com/zhuyiyu/TenderWeave/releases>
+- Gitee Releases（国内镜像）：<https://gitee.com/xian-yi/TenderWeave/releases>
 
 ```bash
 # Linux
@@ -178,7 +181,7 @@ Windows PowerShell 使用 `$env:TW_MODEL_BASE_URL = "..."` 设置同名变量。
 ├── THIRD_PARTY_NOTICES.md     # 第三方依赖许可与声明
 ├── pyproject.toml             # 构建、依赖、tw 入口与工具配置
 ├── uv.lock                    # 锁定依赖（全部来自公开 PyPI）
-├── .github/workflows/         # 镜像同步工作流（GitHub → Gitee）
+├── .github/workflows/         # 发布与镜像同步工作流（GitHub → Gitee）
 ├── packs/                     # 内置 Pack：bidding（招投标）与 general（通用）
 ├── skills/                    # 7 个发行 Skill（见 skills/README.md）
 └── src/

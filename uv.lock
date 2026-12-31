@@ -679,7 +679,7 @@ wheels = [
 ]
 
 [[package]]
-name = "general-agent-workflow"
+name = "tenderweave"
 version = "1.0.1"
 source = { editable = "." }
 dependencies = [

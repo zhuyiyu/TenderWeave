@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v1.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Publish & Mirror to Gitee
+    # Only run in the canonical repository; forks must not publish or read secrets.
+    if: github.repository == 'zhuyiyu/TenderWeave'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release tag
+        id: release
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            raw="${INPUT_TAG}"
+          else
+            raw="${REF_NAME}"
+          fi
+          raw="${raw#refs/tags/}"
+          version="${raw#v}"
+          if [ -z "${version}" ]; then
+            echo "::error::Release tag is empty"
+            exit 1
+          fi
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag v${version}"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches pyproject version
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import tomllib
+
+          version = tomllib.loads(
+              pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          expected = os.environ["RELEASE_VERSION"]
+          if version != expected:
+              raise SystemExit(
+                  f"Release tag version {expected!r} does not match pyproject.toml version {version!r}"
+              )
+          print(f"Release version verified: {version}")
+          PY
+
+      - name: Build Wheel and SHA256SUMS.txt
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip build
+          rm -rf dist
+          python3 -m build --wheel --out-dir dist
+          test -s "dist/tenderweave-${RELEASE_VERSION}-py3-none-any.whl"
+          cd dist
+          sha256sum "tenderweave-${RELEASE_VERSION}-py3-none-any.whl" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -la
+
+      - name: Verify Wheel skills are tw-*
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import zipfile
+
+          wheel = f"dist/tenderweave-{os.environ['RELEASE_VERSION']}-py3-none-any.whl"
+          with zipfile.ZipFile(wheel) as archive:
+              names = archive.namelist()
+          skill_dirs = sorted({
+              name.split("/")[1]
+              for name in names
+              if name.startswith("skills/") and len(name.split("/")) > 2
+          })
+          tw_dirs = [name for name in skill_dirs if name.startswith("tw-")]
+          gaw_dirs = [name for name in skill_dirs if "gaw" in name.lower()]
+          if len(tw_dirs) != 7 or gaw_dirs:
+              raise SystemExit(f"Unexpected Wheel skills: {skill_dirs}")
+          print("Verified Wheel skills:", ", ".join(tw_dirs))
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release.outputs.tag }}
+          name: ${{ steps.release.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            dist/*.whl
+            dist/SHA256SUMS.txt
+
+      - name: Mirror Release & Assets to Gitee
+        if: github.repository == 'zhuyiyu/TenderWeave'
+        env:
+          GITEE_USERNAME: ${{ secrets.GITEE_USERNAME }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ secrets.GITEE_USERNAME }}
+          GITEE_REPO: TenderWeave
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_USERNAME}" ] || [ -z "${GITEE_TOKEN}" ]; then
+            echo "::error::Missing GITEE_USERNAME or GITEE_TOKEN secret"
+            exit 1
+          fi
+          python3 deploy/sync-gitee-release.py \
+            --tag "${{ steps.release.outputs.tag }}" \
+            --dir dist \
+            --wait-tag 180

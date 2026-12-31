@@ -1,5 +1,5 @@
 [project]
-name = "general-agent-workflow"
+name = "tenderweave"
 version = "1.0.1"
 description = "TenderWeave (织标) — Skill + CLI bidding workbench foundation"
 readme = "README.md"
@@ -51,8 +51,6 @@ dev = [
 
 [project.scripts]
 tw = "interfaces.cli.main:_run_cli"
-gaw = "interfaces.cli.main:_run_cli"
-gaw-parse-worker = "interfaces.cli.parse_worker:main"
 
 [build-system]
 requires = ["hatchling"]

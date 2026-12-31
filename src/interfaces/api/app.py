@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from core.env_compat import apply_tw_env_bridge
 from core.errors import InvalidInputError, UnauthenticatedError
 from core.models import ActorContext
 from core.services.core import CoreService
@@ -25,6 +26,8 @@ from interfaces.api.routers import (
 )
 from interfaces.api.middleware import install_middleware
 from interfaces.api.error_projection import install_error_handlers
+
+apply_tw_env_bridge()
 
 _LOG = logging.getLogger(__name__)
 
@@ -176,7 +179,7 @@ def create_app(config: ApiConfig | None = None, core: CoreService | None = None)
         if index.is_file():
             return FileResponse(index, media_type="text/html")
         return {
-            "name": "general-agent-workflow",
+            "name": "tenderweave",
             "version": "1.0.1",
             "status": "api-only",
             "docs": "/docs" if cfg.token else None,
@@ -216,7 +219,7 @@ def run_server(
     bind_host = host.strip("[]").lower()
     if bind_host != "localhost" and not is_loopback_peer(bind_host):
         if not cfg.token:
-            raise InvalidInputError("非回环监听需要配置 GAW_API_TOKEN", field="host")
+            raise InvalidInputError("非回环监听需要配置 TW_API_TOKEN", field="host")
         service_only = allow_service_only_remote or cfg.allow_service_only_remote
         if (
             (cfg.web_dist / "index.html").is_file()
@@ -227,7 +230,7 @@ def run_server(
                 "远程 Web 需要启用具名自然人登录，或显式允许仅服务令牌模式", field="host"
             )
         if bind_host not in {allowed.lower() for allowed in cfg.allowed_hosts}:
-            _LOG.warning("GAW_ALLOWED_HOSTS 未包含监听地址 %s", host)
+            _LOG.warning("TW_ALLOWED_HOSTS 未包含监听地址 %s", host)
     app = create_app(cfg)
     # Forwarded headers are evaluated only by the application's explicit trust policy.
     uvicorn.run(app, host=host, port=port, log_level="warning", reload=False, proxy_headers=False)

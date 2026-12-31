@@ -21,6 +21,7 @@ from fastmcp.server.middleware import Middleware
 from pydantic import ValidationError
 
 from core.actions import global_registry
+from core.env_compat import apply_tw_env_bridge
 from core.errors import DomainError, UnauthenticatedError
 from core.models import ActorContext, Scope, SourceSearch
 from core.security.error_projection import project_error
@@ -28,6 +29,8 @@ from core.services.core import CoreService
 from core.services.excel_export import ExcelExportError
 from core.services.media_layout import MediaLayoutError
 from core.services.pdf_raster import PdfRasterError
+
+apply_tw_env_bridge()
 
 _LOG = logging.getLogger(__name__)
 
@@ -77,7 +80,7 @@ def build_mcp_server(
     actor_resolver: Callable[[], ActorContext] | None = None,
 ) -> FastMCP:
     mcp = FastMCP(
-        name="general-agent-workflow",
+        name="tenderweave",
         instructions=(
             "Controlled workbench tools projected from ActionRegistry. "
             "Use project_id/lot_id scope only; never pass host paths. "
@@ -148,7 +151,7 @@ def build_mcp_server(
         actor_resolver=current_actor,
     )
 
-    @mcp.resource("gaw://packs/{pack_id}/{version}")
+    @mcp.resource("tw://packs/{pack_id}/{version}")
     def pack_resource(pack_id: str, version: str) -> str | ResourceResult:
         """Read the whitelisted Pack catalog projection for one fixed version."""
         try:

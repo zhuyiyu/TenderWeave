@@ -11,6 +11,7 @@ import typer
 from rich.console import Console
 
 from core.contracts.receipt import EXIT_VERIFY_FAILED, QUALITY_FAIL
+from core.env_compat import apply_tw_env_bridge
 from core.errors import InvalidInputError
 from core.models_phase2 import DecisionRequest, SubmitTask, TaskQuery
 from core.models import (
@@ -32,6 +33,8 @@ from interfaces.cli.client import (
     CliGroup, configure as configure_cli, emit as emit_result, guard_command as guard_cli_command,
     runtime as cli_runtime,
 )
+
+apply_tw_env_bridge()
 
 TW_BRAND = "织标工作台 · TenderWeave"
 TW_HELP = "织标工作台 · TenderWeave CLI"
@@ -161,7 +164,7 @@ def main(
                 installed = ""
         if not installed:
             try:
-                installed = package_version("general-agent-workflow")
+                installed = package_version("tenderweave")
             except PackageNotFoundError:
                 installed = "1.0.1"
         console.print(f"{TW_BRAND} {installed}")
