@@ -66,18 +66,31 @@ def addendum_apply(
     impact_id: str | None = typer.Option(None, "--impact"),
     force_unlock_ids: str | None = typer.Option(None, "--force-unlock-ids"),
     addendum: str | None = typer.Option(None, "--addendum"),
+    confirmed_by: str | None = typer.Option(None, "--confirmed-by"),
     wait: bool = typer.Option(False, "--wait"),
 ) -> None:
     del wait
+    from core.models import ActorContext
+    from core.services.outbound_http import active_engine
     rt = _rt()
     rt.project_id = project
     rt.lot_id = lot
     scope = rt.scope()
+    actor = rt.actor()
+    if active_engine() == "agent":
+        by = (confirmed_by or "").strip()
+        if not by or by == "local_user":
+            aid_hint = addendum_id or addendum or "<ADD-ID>"
+            raise CliError("零 API 模式应用补遗须自然人显式确认：请先 addendum-show 核对差异，再传 --confirmed-by <具名自然人>",
+                           code="CONFIRMATION_REQUIRED", exit_code=3,
+                           details={"reason_code": "CONFIRMATION_REQUIRED", "addendum_id": aid_hint,
+                                    "next_actions": [{"action": "addendum_show", "command": f"tw --root {rt.root} --json tender addendum-show -p {scope.project_id} -l {scope.lot_id} --addendum {aid_hint}"}]})
+        actor = ActorContext(operator=by, approver=by, actor_type="human", request_id="cli")
     resolved_addendum = addendum_id or addendum
     if not rt.server and (impact_id or force_unlock_ids or (resolved_addendum and not targets and not timeline_fields)):
         force_ids = [item.strip() for item in (force_unlock_ids or "").split(",") if item.strip()]
         payload = rt.local().workbench.apply_addendum_impact(
-            scope, rt.actor(), impact_id=impact_id, addendum_id=resolved_addendum,
+            scope, actor, impact_id=impact_id, addendum_id=resolved_addendum,
             force_unlock_ids=force_ids, operation_key=rt.operation_key())
         _emit_payload(payload)
         return
@@ -136,7 +149,7 @@ def addendum_apply(
             from core.contracts.workbench_documents import AddendumApplyBody
 
             last_payload = service.workbench.apply_addendum(
-                scope, rt.actor(), resolved_addendum, AddendumApplyBody.model_validate(body))
+                scope, actor, resolved_addendum, AddendumApplyBody.model_validate(body))
         applied_targets += len(batch_targets)
         if index == 0:
             applied_timeline = selected_timeline

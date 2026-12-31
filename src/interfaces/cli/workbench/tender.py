@@ -152,10 +152,12 @@ def tender_view(
             "evidence": f"当前标段 {req_total} 条款 / {len(chapters)} 章节，空产物不可视为通过",
         })
         actions = list(payload.get("next_actions") or [])
+        from core.services.outbound_http import active_engine
         actions.insert(0, {
-            "action": "tender_ingest",
-            "command": "tw --json tender ingest -p <PRJ> -l <LOT> --file <招标文件> --kind procurement --wait",
-            "reason": "查出 0 条款/0 章节，请先执行 tender ingest 拆标后再查看",
+            "action": "work_prepare" if active_engine() == "agent" else "tender_ingest",
+            "command": (f"tw --root {rt.root} --json work prepare -p {scope.project_id} -l {scope.lot_id} --kind tender.extract --file <招标文件.docx>"
+                        if active_engine() == "agent" else "tw --json tender ingest -p <PRJ> -l <LOT> --file <招标文件> --kind procurement --wait"),
+            "reason": "查出 0 条款/0 章节；零 API 模式请用 work 任务包拆标" if active_engine() == "agent" else "查出 0 条款/0 章节，请先执行 tender ingest 拆标后再查看",
         })
         payload.update({"quality_gate": "warn", "anomalies": anomalies, "next_actions": actions})
     _emit_payload(payload, read_only=True)
@@ -357,3 +359,50 @@ def tender_compare_external(
         service = rt.local()
     report = service.workbench.compare_tender_external(scope, rt.actor(), pack=raw_pack, operation_key=operation_key, dry_run=dry_run)
     _emit_payload(_external_compare_payload(report, scope))
+
+
+@tender_app.command("confirm-scope")
+def tender_confirm_scope(
+    project: str | None = typer.Option(None, "--project", "-p"),
+    lot: str | None = typer.Option(None, "--lot", "-l"),
+    scope: str = typer.Option("all", "--scope"),
+    confirmed_by: str | None = typer.Option(None, "--confirmed-by"),
+    table_kind: str = typer.Option("both", "--table-kind"),
+    operation_key: str | None = typer.Option(None, "--operation-key"),
+    status: bool = typer.Option(False, "--status"),
+    confirmation_id: str | None = typer.Option(None, "--confirmation-id"),
+) -> None:
+    from core.models import ActorContext
+    from core.services.workbench.deviation.confirmation import confirm_tender_scope, get_tender_scope_confirmation
+    from core.services.workbench.repository import WorkbenchRepository
+
+    rt = _rt()
+    if rt.server:
+        raise CliError("tender confirm-scope 仅支持 --root 本地模式", code="LOCAL_ONLY", exit_code=EXIT_INPUT)
+    sc = rt.scope(project, lot)
+    repo = WorkbenchRepository(rt.root)
+    if status:
+        payload = get_tender_scope_confirmation(repo, sc, rt.actor())
+        by = confirmed_by
+    else:
+        by = (confirmed_by or "").strip()
+        if not by or by == "local_user":
+            raise CliError("范围确认须由具名自然人执行：请传 --confirmed-by <真实姓名/工号>（不可使用默认 local_user）",
+                           code="CONFIRMATION_REQUIRED", exit_code=3)
+        actor = ActorContext(operator=by, approver=by, actor_type="human", request_id="cli")
+        rec = confirm_tender_scope(repo, sc, actor, {"scope": scope, "confirmed_by": by, "table_kind": table_kind,
+                                                     "operation_key": operation_key or rt.operation_key()})
+        payload = {**get_tender_scope_confirmation(repo, sc, actor), "just_confirmed": rec}
+    rec = payload.get("confirmation") or {}
+    cid = payload.get("confirmation_id")
+    _emit_payload({
+        **payload,
+        "scope_credential": cid,
+        "queried_confirmation_id": confirmation_id,
+        "credential_match": (confirmation_id == cid) if confirmation_id else None,
+        "requirement_digest": rec.get("requirement_digest"),
+        "basis": {"baseline_revision": payload.get("baseline_revision"), "confirmed_baseline_revision": payload.get("confirmed_baseline_revision"),
+                  "requirement_digest": rec.get("requirement_digest"), "req_count": len(rec.get("req_revs") or {})},
+        "confirmed_by_name": by,
+        "readback_command": f"tw --root {rt.root} --json tender confirm-scope -p {sc.project_id} -l {sc.lot_id} --status --confirmation-id {cid}",
+    })

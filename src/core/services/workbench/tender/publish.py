@@ -321,6 +321,7 @@ class _TenderPublishMixin(_TenderBase):
         filename: str = "addendum",
         source_key_value: str = "",
         telemetry: Mapping[str, Any] | None = None,
+        manage_transaction: bool = True,
     ) -> tuple[dict[str, Any], float]:
         row_publish_started = time.monotonic()
         addendum_id = new_id("ADD")
@@ -689,6 +690,8 @@ class _TenderPublishMixin(_TenderBase):
         )
         if on_inline_rag is not None:
             on_inline_rag(inline_ok)
+        if not manage_transaction:
+            return receipt, row_publish_started
         self._commit_with_preview_cleanup(
             conn,
             paths,
@@ -735,6 +738,7 @@ class _TenderPublishMixin(_TenderBase):
         inline_overlap: int,
         publication_committed: Callable[[], bool],
         telemetry: Mapping[str, Any] | None = None,
+        manage_transaction: bool = True,
     ) -> tuple[dict[str, Any], float]:
         pending_warnings = list(pending_warnings)
         detected_anomaly = _detect_separated_tech_spec(list(chapters or []), prepared_requirements, parsed.units)
@@ -1020,6 +1024,8 @@ class _TenderPublishMixin(_TenderBase):
         )
         if on_inline_rag is not None:
             on_inline_rag(inline_ok)
+        if not manage_transaction:
+            return receipt, row_publish_started
         self._commit_with_preview_cleanup(
             conn,
             paths,

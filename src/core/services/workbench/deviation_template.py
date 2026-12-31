@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import re
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from core.models import ActorContext, Scope
+from core.services.outbound_http import active_engine
 from core.services.workbench.repository import WorkbenchRepository, iso, json_load, new_id
 
 _KEYWORDS = ("技术规格偏离表", "技术偏离表", "点对点应答表", "商务偏离表", "偏离表")
@@ -280,7 +279,7 @@ class DeviationTemplateService:
     def _vision_spec(self, scope: Scope, actor: ActorContext, data: bytes, *,
                      source_doc_id: str | None, source_sha256: str | None,
                      domain: str) -> dict[str, Any] | None:
-        if not data or not data.startswith(b"%PDF"):
+        if active_engine() == "agent" or not data or not data.startswith(b"%PDF"):
             return None
         try:
             from core.services.parsing.pdf_utils import PdfReader
@@ -375,12 +374,14 @@ class DeviationTemplateService:
         if selected is not None:
             spec = self._spec_from_table(selected, source_doc_id=source_doc_id,
                                          source_sha256=source_sha256)
+        elif active_engine() == "agent":
+            spec = self.default_spec(domain, source_doc_id=source_doc_id, source_sha256=source_sha256)
+            spec["spec_id"] = new_id("DTS")
         else:
             spec = self._vision_spec(scope, actor, data or b"", source_doc_id=source_doc_id,
                                      source_sha256=source_sha256, domain=domain) or {}
             if not spec:
-                spec = self.default_spec(domain, source_doc_id=source_doc_id,
-                                         source_sha256=source_sha256)
+                spec = self.default_spec(domain, source_doc_id=source_doc_id, source_sha256=source_sha256)
                 spec["spec_id"] = new_id("DTS")
         if chapter_path and not spec.get("chapter_path"):
             spec["chapter_path"] = chapter_path
@@ -406,32 +407,36 @@ class DeviationTemplateService:
                  json.dumps(spec["sample_rows"], ensure_ascii=False),
                  spec.get("audit_log_id"), 1, now, now),
             )
-            return spec
+            return self._attach_agent_hint(spec)
+
+    def _attach_agent_hint(self, spec: dict[str, Any]) -> dict[str, Any]:
+        if active_engine() == "agent" and not self.is_detected_spec(spec):
+            out = dict(spec)
+            out["agent_guidance_zh"] = "零 API（agent）模式绝不触发隐式视觉推理；结构识别未命中偏离表原表时已给默认列头。请补充可读的招标偏离表 Word 模板后重新查看，或显式加 --engine api 使用模型视觉识别。"
+            out["next_actions"] = [
+                {"action": "supply_template", "label": "补充可读的招标偏离表 Word 模板后重试 deviation template-show"},
+                {"action": "explicit_engine_api", "label": "确需视觉模型识别模板时显式加 --engine api（会产生模型调用）"},
+            ]
+            return out
+        return spec
 
     def detect_for_project(self, scope: Scope, actor: ActorContext, *, domain: str = "technical",
                            force: bool = False) -> dict[str, Any]:
         """Detect using the latest registered procurement source when not done yet."""
         existing = self.get_active_spec(scope, actor, domain)
         if existing.get("spec_id") and not force:
-            return existing
+            return self._attach_agent_hint(existing)
         with self.repo.open(scope, actor) as (paths, conn, _r):
             rows = conn.execute(
-                "SELECT source_doc_id,version,relative_path,sha256 FROM sources "
+                "SELECT source_doc_id,version,relative_path,sha256,origin_label FROM sources "
                 "WHERE project_id=? AND lot_id=? AND source_kind='procurement' "
                 "ORDER BY created_at DESC LIMIT 1", (scope.project_id, scope.lot_id),
             ).fetchone()
         if rows is None:
-            return existing
-        data = None
-        try:
-            from core.storage.worldirs import open_work_lot_fds
-            name = Path(str(rows["relative_path"] or "")).name
-            if name:
-                with open_work_lot_fds(paths, scope.lot_id) as (_w, lot_fd):
-                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=lot_fd)
-                    with os.fdopen(fd, "rb") as stream:
-                        data = stream.read()
-        except Exception:
-            data = None
-        return self.detect_and_save(scope, actor, data=data, source_doc_id=str(rows["source_doc_id"]),
+            return self._attach_agent_hint(existing)
+        from core.services.context_assembly import load_registered_source_bytes
+        loaded = load_registered_source_bytes(paths, scope, dict(rows))
+        data = loaded[1] if loaded else None
+        spec = self.detect_and_save(scope, actor, data=data, source_doc_id=str(rows["source_doc_id"]),
                                     source_sha256=str(rows["sha256"]), domain="all", force=force)
+        return self._attach_agent_hint(spec)

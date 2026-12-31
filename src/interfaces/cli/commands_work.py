@@ -10,9 +10,11 @@ import typer
 
 from core.errors import InvalidInputError
 from core.services.workbench.agent_work import apply_work, finish_work, prepare_work, status_work
+from core.services.workbench.tender import agent as _tender_work_domains
 from interfaces.cli.client import EXIT_INPUT, CliError, atomic_write, emit, guard_command, runtime
 from interfaces.cli.envelope import dry_run_enabled
 
+_ = _tender_work_domains
 work_app = typer.Typer(help="零 API 任务包（prepare/status/apply/finish）")
 _MAX_INPUT_BYTES = 4 * 1024 * 1024
 
@@ -53,11 +55,12 @@ def _read_result(input_path: Path | None) -> tuple[dict[str, Any], int]:
 def work_prepare(project: str | None = typer.Option(None, "--project", "-p"), lot: str | None = typer.Option(None, "--lot", "-l"),
                  kind: str | None = typer.Option(None, "--kind"), run: str | None = typer.Option(None, "--run"), part: str | None = typer.Option(None, "--part"),
                  file: Path | None = typer.Option(None, "--file"), source_doc_id: str | None = typer.Option(None, "--source-doc-id"),
-                 parts: int | None = typer.Option(None, "--parts", min=1, max=200), units_per_part: int | None = typer.Option(None, "--units-per-part", min=1, max=500)) -> None:
+                 parts: int | None = typer.Option(None, "--parts", min=1, max=200), units_per_part: int | None = typer.Option(None, "--units-per-part", min=1, max=500),
+                 supplement_run: str | None = typer.Option(None, "--supplement-run")) -> None:
     rt, scope, actor, dry = _ctx(project, lot)
     out = prepare_work(rt.root, scope, actor, engine=rt.engine, kind=kind, run=run, part=part, file=file,
                        source_doc_id=source_doc_id, parts_count=parts, units_per_part=units_per_part,
-                       idempotency_key=rt.idempotency_key, dry_run=dry)
+                       idempotency_key=rt.idempotency_key, dry_run=dry, supplement_run=supplement_run)
     if rt.out is not None and out.get("packet") is not None:
         if dry:
             out["out_planned"] = str(rt.out)
