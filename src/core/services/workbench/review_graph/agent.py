@@ -22,6 +22,45 @@ _SELF = {"self_review", "self", "same_session", "writer_self_review", "self-chec
 _INDEP = {"independent_subagent", "independent", "fresh_session", "fresh_subagent", "independent_human", "clean_session", "isolated_subagent"}
 _BID_KEYS = ("bid_docx", "bid_file", "bid_path", "target_docx", "target_file", "final_docx", "new_docx", "new_bid_docx", "revised_docx", "bid")
 _PREV_KEYS = ("prev_findings", "prev_findings_file", "previous_findings", "prev_report", "prior_findings")
+_SESSION_PLACEHOLDERS = {"n/a", "na", "none", "null", "nil", "undefined", "tbd", "todo", "default", "anonymous", "anon", "self", "self_review", "self-review", "writer", "reviewer", "session", "session_id", "id", "?", "??", "-", "agent", "subagent", "independent", "independent_subagent", "fresh_session", "clean_session", "占位", "未知", "同人", "同一会话", "相同会话"}
+
+
+def _session_id(raw: Any) -> str | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    low = text.casefold()
+    compact = re.sub(r"\s+", " ", low)
+    if compact.startswith(("<", "{", "[")) and compact.endswith((">", "}", "]")):
+        return None
+    if any(token in compact for token in ("placeholder", "unknown", "占位", "未知", "example", "sample")):
+        return None
+    if compact.startswith("same") or compact in _SESSION_PLACEHOLDERS:
+        return None
+    return text
+
+
+def _substantive(value: Any) -> bool:
+    text = str(value or "").strip()
+    if not text or not re.search(r"[^\W_]", text, re.UNICODE):
+        return False
+    return text.casefold() not in {"placeholder", "unknown", "n/a", "na", "none", "null", "nil", "undefined", "tbd", "todo"}
+
+
+def _clean_tender(reqs: list[dict[str, Any]], docs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    out_reqs: list[dict[str, Any]] = []
+    for r in reqs:
+        q = next((str(r.get(k) or "").strip() for k in ("quote", "source_quote") if _substantive(r.get(k))), "")
+        if not q:
+            continue
+        out_reqs.append({**r, "quote": q, "source_quote": q, "title": str(r.get("title") or "").strip()})
+    out_docs: list[dict[str, Any]] = []
+    for d in docs:
+        txt = str(d.get("text") or "").strip()
+        if not _substantive(txt):
+            continue
+        out_docs.append({**d, "text": txt})
+    return out_reqs, out_docs
 
 
 def _need(bad: Any, msg: str, *, code: str | None = None, field: str | None = None, details: dict[str, Any] | None = None) -> None:
@@ -250,10 +289,11 @@ def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any) -> tuple[bool, li
             docs.extend(_parse_docx(p, "tender_docx")["blocks"])
             tpath, tsha = str(p), _sha(p.read_bytes())
             break
-    explicit_empty = ("tender_basis" in spec or "tender_requirements" in spec) and not reqs and not docs
-    if not reqs and not docs and flag is not False and not (explicit_empty and flag is None):
+    explicit_basis = "tender_basis" in spec or "tender_requirements" in spec
+    if not reqs and not docs and flag is not False and not explicit_basis:
         rows = conn.execute("SELECT req_id,title,source_quote,requirement_level,requirement_domain,clause_label FROM v11_requirements WHERE project_id=? AND lot_id=? AND is_current=1 ORDER BY COALESCE(source_order,999999999),req_id", (scope.project_id, scope.lot_id)).fetchall()
         reqs = [{"req_id": str(r["req_id"]), "title": str(r["title"] or ""), "quote": str(r["source_quote"] or ""), "source_quote": str(r["source_quote"] or ""), "requirement_level": str(r["requirement_level"] or "normal"), "requirement_domain": str(r["requirement_domain"] or "technical"), "clause_label": str(r["clause_label"] or "")} for r in rows]
+    reqs, docs = _clean_tender(reqs, docs)
     return bool(reqs or docs), reqs, docs, tpath, tsha
 
 
@@ -264,32 +304,48 @@ def _visual(raw: Any, image_count: int, declared: dict[str, Any] | None = None) 
         checked = raw.get("images_checked", raw.get("checked", base.get("images_checked", 0)))
         verified = raw.get("visual_verified", raw.get("verified", base.get("visual_verified")))
         if isinstance(checked, bool):
+            checked = 0
             if verified is None:
-                verified = checked
-            checked = image_count if checked else 0
+                verified = False
+        if isinstance(total, bool):
+            total = 0
+        if isinstance(verified, str):
+            verified = verified.strip().casefold() in {"1", "true", "yes", "y"}
     elif isinstance(raw, list):
         total, checked, verified = image_count, len(raw), len(raw) >= image_count
     elif isinstance(raw, bool):
-        total, checked, verified = image_count, (image_count if raw else 0), raw
+        total, checked, verified = image_count, 0, False
     elif raw is None:
         total, checked, verified = base.get("images_total", image_count), base.get("images_checked", 0), base.get("visual_verified", image_count == 0)
+        if isinstance(checked, bool):
+            checked = 0
+            if verified is None:
+                verified = False
     else:
         raise InvalidInputError("visual_coverage 格式非法", field="visual_coverage")
     try:
         total_i, checked_i = max(0, int(total)), max(0, int(checked))
     except (TypeError, ValueError) as exc:
         raise InvalidInputError("visual_coverage 计数必须为整数", field="visual_coverage") from exc
-    verified_b = bool(verified) if verified is not None else (image_count == 0 or checked_i >= image_count)
-    ok = image_count == 0 or (verified_b and checked_i >= image_count)
-    return {"images_total": max(image_count, total_i), "images_checked": checked_i, "visual_verified": verified_b, "actual_image_count": image_count, "visual_ok": ok, "status": "no_images" if image_count == 0 else ("verified" if ok else "unverified")}
+    total_ok = total_i >= image_count
+    counts_ok = image_count == 0 or (total_ok and checked_i >= image_count)
+    verified_b = bool(verified) if verified is not None else counts_ok
+    ok = image_count == 0 or (verified_b and counts_ok)
+    status = "no_images" if image_count == 0 else ("verified" if ok else "unverified")
+    return {"images_total": image_count, "images_checked": checked_i, "visual_verified": True if image_count == 0 else ok, "declared_images_total": total_i, "actual_image_count": image_count, "visual_ok": ok, "status": status}
 
 
 def _independence(result: dict[str, Any], writer: str | None) -> dict[str, Any]:
     origin = result.get("origin") if isinstance(result.get("origin"), dict) else {}
     ind = result.get("independence") if isinstance(result.get("independence"), dict) else {}
     rev = result.get("reviewer") if isinstance(result.get("reviewer"), dict) else {}
-    reviewer = str(result.get("reviewer_session") or result.get("reviewer_session_ref") or result.get("session_ref") or rev.get("session_id") or rev.get("session_ref") or ind.get("reviewer_session") or origin.get("session_ref") or "").strip()
-    writer_out = str(writer or result.get("writer_session") or result.get("writer_session_ref") or ind.get("writer_session") or "").strip()
+    reviewer_raw = result.get("reviewer_session") or result.get("reviewer_session_ref") or result.get("session_ref") or rev.get("session_id") or rev.get("session_ref") or ind.get("reviewer_session") or origin.get("session_ref") or ""
+    reviewer = _session_id(reviewer_raw)
+    result_writer_raw = result.get("writer_session") or result.get("writer_session_ref") or ind.get("writer_session") or origin.get("writer_session_ref") or origin.get("writer_session") or ""
+    result_writer = _session_id(result_writer_raw)
+    snapshot_writer = _session_id(writer)
+    writer_out = snapshot_writer or result_writer
+    writer_evidence_ok = bool(snapshot_writer) and not (str(result_writer_raw or "").strip() and not result_writer) and (not result_writer or result_writer.casefold() == snapshot_writer.casefold())
     mode = str(result.get("review_mode") or result.get("mode") or ind.get("mode") or origin.get("mode") or origin.get("executor") or "").strip().lower()
     claimed: bool | None = None
     for key in ("independent_review", "independent"):
@@ -309,14 +365,21 @@ def _independence(result: dict[str, Any], writer: str | None) -> dict[str, Any]:
         claimed = False
     self_decl = bool(result.get("self_review") is True or mode in _SELF or claimed is False)
     pending_explicit = result.get("pending_independent_review") is True
-    distinct = bool(writer_out and reviewer and writer_out != reviewer)
-    verified = bool(claimed is True and distinct and not self_decl and not pending_explicit)
+    mode_ok = mode in _INDEP
+    distinct = bool(writer_out and reviewer and writer_out.casefold() != reviewer.casefold())
+    verified = bool(claimed is True and mode_ok and reviewer and writer_evidence_ok and distinct and not self_decl and not pending_explicit)
     if verified:
         status, note = "independent_review", "已记录独立子代理或干净会话标识，且与撰写会话不同"
-    elif self_decl or (writer_out and reviewer and writer_out == reviewer):
+    elif self_decl or (writer_out and reviewer and writer_out.casefold() == reviewer.casefold()):
         status, note = "self_review", "检测到自审或同一会话，不得冒充独立盲审，已降级为待独立复核"
     elif not reviewer:
-        status, note = "pending_independent_review", "未提供独立审查者会话标识，无法验证独立性，已标待独立复核"
+        status, note = "pending_independent_review", "未提供有效独立审查者会话标识（空值或占位符无效），无法验证独立性，已标待独立复核"
+    elif not snapshot_writer:
+        status, note = "pending_independent_review", "缺少有效撰写者/源会话记录（空值或占位符无效），无法验证独立性，已标待独立复核"
+    elif not writer_evidence_ok:
+        status, note = "pending_independent_review", "提交的撰写者会话与任务快照不一致或无效，无法验证独立性，已标待独立复核"
+    elif not mode_ok:
+        status, note = "pending_independent_review", "缺少有效独立子代理或干净会话模式证明，已标待独立复核"
     else:
         status, note = "pending_independent_review", "独立性证据不足或无法与撰写会话比对，已标待独立复核"
     return {"independent_review": verified, "independence_verified": verified, "pending_independent_review": not verified, "review_mode": status, "reviewer_session": reviewer or None, "writer_session": writer_out or None, "sessions_distinct": distinct, "self_review_only": status == "self_review", "independence_note": note}
@@ -426,12 +489,12 @@ def _prep(kind: str, fn: str, data: bytes, parts_count: Any, units_per_part: Any
     if only_disq:
         unrev.append("仅查废标红线项（未查评分/一致性等范围）")
     if not has_tender:
-        unrev.append("缺少招标依据：仅审稿件内部一致性，不得宣称符合招标要求")
+        unrev.append("缺少招标依据（无招标依据）：仅审稿件内部一致性，不得宣称符合招标要求")
     if image_count > 0 and not visual["visual_ok"]:
-        unrev.append(f"内嵌图片未完成视觉核验（已核 {visual['images_checked']}/{image_count}）")
+        unrev.append(f"内嵌图片未完成视觉核验（未看图，已核 {visual['images_checked']}/{image_count}）")
     unrev = list(dict.fromkeys(unrev))
     scope_boundary = {"included_chapters": included_ch, "requested_chapters": includes, "excluded_chapters": excluded_ch, "excluded_vendors": vendors, "only_disqualifiers": only_disq, "declared_scope": declared, "max_rounds": max_rounds, "has_tender_basis": has_tender, "tender_basis_available": has_tender, "unreviewed_scope": unrev, "whole_book_pass_allowed": False, "compliance_claim_allowed": False, "statement": "本次为声明范围内的只读独立盲审；部分审查、未看图、缺依据或未独立复核时不得宣称整本合格或符合招标要求。"}
-    writer = str(spec.get("writer_session") or spec.get("writer_session_ref") or spec.get("writer_session_id") or spec.get("writing_session") or "").strip() or None
+    writer = str(spec.get("writer_session") or spec.get("writer_session_ref") or spec.get("writer_session_id") or spec.get("writing_session") or spec.get("source_session") or spec.get("source_session_ref") or "").strip() or None
     entry = {"sources": sources, "targets": targets, "scope_boundary": scope_boundary, "tender_basis": reqs, "tender_sources": docs, "has_tender_basis": has_tender, "prev_findings": prev_items, "visual_coverage": visual, "bid_meta": {"source_label": source_label, "sha256": bid_sha, "block_count": len(kept), "chapter_count": len(included_ch), "image_count": image_count, "all_chapters": all_ch, "bid_path": bid_path}, "writer_session": writer, "max_rounds": max_rounds, "declared_scope": declared, "review_kind": kind}
     snapshot = {"review_kind": kind, "bid_path": bid_path, "bid_sha256": bid_sha, "prev_path": prev_path, "prev_sha256": prev_sha, "tender_path": tender_path, "tender_sha256": tender_sha, "writer_session_ref": writer, "has_tender_basis": has_tender, "image_count": image_count, "target_ids": [t["id"] for t in targets], "scope_boundary": scope_boundary, "max_rounds": max_rounds}
     info = {"source_kind": "reference", "run_extra": {"review_kind": kind, "review_snapshot": snapshot}, "plan_extra": {"review_kind": kind, "target_count": len(targets), "block_count": len(targets), "chapter_count": len(included_ch), "finding_count": len(prev_items), "has_tender_basis": has_tender, "image_count": image_count}, "prepare_extra": {"review_kind": kind, "has_tender_basis": has_tender, "unreviewed_scope": unrev, "whole_book_pass_allowed": False, "compliance_claim_allowed": False}}
@@ -441,7 +504,7 @@ def _prep(kind: str, fn: str, data: bytes, parts_count: Any, units_per_part: Any
 def _pkt(domain: WorkDomain, run_id: str, scope: Any, part_id: str, base_rev: int, ref: dict[str, Any], chunk: list[dict[str, Any]], info: dict[str, Any]) -> dict[str, Any]:
     e, kind = chunk[0], domain.kind
     core = _base_pkt(domain, run_id, scope, part_id, base_rev, ref, info)
-    core.update({"read_only": True, "review_kind": kind, "targets": e["targets"], "sources": e["sources"], "scope_boundary": e["scope_boundary"], "tender_basis": e["tender_basis"], "has_tender_basis": e["has_tender_basis"], "tender_basis_available": e["has_tender_basis"], "tender_sources": e["tender_sources"], "visual_coverage": e["visual_coverage"], "max_rounds": e["max_rounds"], "declared_scope": e["declared_scope"], "bid_meta": e["bid_meta"], "isolation": {"read_only": True, "no_writer_history": True, "allowed_inputs": ["declared_scope", "tender_basis", "target_bid", "prev_findings_optional"], "forbidden": ["writer_history", "draft_history", "project_db", "global_memory", "prior_conclusions", "writer_notes"]}, "session_policy": {"require_independent_reviewer": True, "record_reviewer_and_writer_sessions": True, "self_review_must_be_labeled": True}})
+    core.update({"read_only": True, "review_kind": kind, "targets": e["targets"], "sources": e["sources"], "scope_boundary": e["scope_boundary"], "tender_basis": e["tender_basis"], "has_tender_basis": e["has_tender_basis"], "tender_basis_available": e["has_tender_basis"], "tender_sources": e["tender_sources"], "visual_coverage": e["visual_coverage"], "max_rounds": e["max_rounds"], "declared_scope": e["declared_scope"], "bid_meta": e["bid_meta"], "image_audit": {"embedded_image_count": int(e["bid_meta"]["image_count"]), "images_total": int(e["visual_coverage"]["images_total"]), "images_checked": int(e["visual_coverage"]["images_checked"]), "status": e["visual_coverage"]["status"]}, "isolation": {"read_only": True, "no_writer_history": True, "allowed_inputs": ["declared_scope", "tender_basis", "target_bid", "prev_findings_optional"], "forbidden": ["writer_history", "draft_history", "project_db", "global_memory", "prior_conclusions", "writer_notes"]}, "session_policy": {"require_independent_reviewer": True, "record_reviewer_and_writer_sessions": True, "self_review_must_be_labeled": True}})
     if kind == "review.recheck" or e["prev_findings"]:
         core["prev_findings"] = e["prev_findings"]
     first = e["targets"][0] if e["targets"] else {"id": "B0001", "chapter": "全文", "location": "段落1"}
@@ -503,10 +566,13 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
     raw_findings = result.get("findings")
     _need(not isinstance(raw_findings, list), "result.findings 必须为数组", field="findings")
     bid_text = "\n".join(str(s.get("text") or "") for s in pkt.get("sources") or [])
-    tender_text = "\n".join([*[str(r.get("quote") or r.get("source_quote") or r.get("title") or "") for r in pkt.get("tender_basis") or []], *[str(d.get("text") or "") for d in pkt.get("tender_sources") or []]])
+    pkt_reqs = [r for r in pkt.get("tender_basis") or [] if isinstance(r, dict) and any(_substantive(r.get(k)) for k in ("quote", "source_quote"))]
+    pkt_docs = [d for d in pkt.get("tender_sources") or [] if isinstance(d, dict) and _substantive(d.get("text"))]
+    has_tender = bool(pkt.get("has_tender_basis")) and bool(pkt_reqs or pkt_docs)
+    tender_text = "\n".join([*[str(r.get("quote") or r.get("source_quote") or "") for r in pkt_reqs], *[str(d.get("text") or "") for d in pkt_docs]])
     findings, seen = [], set()
     for i, raw in enumerate(raw_findings):
-        f = _normalize_finding(raw, bid_text, tender_text, bool(pkt.get("has_tender_basis")), i)
+        f = _normalize_finding(raw, bid_text, tender_text, has_tender, i)
         _need(f["finding_id"] in seen, f"findings[{i}] finding_id 重复", field="findings")
         seen.add(f["finding_id"])
         findings.append(f)
@@ -538,11 +604,17 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
     else:
         raise InvalidInputError("unverified_scope 必须为数组", field="unverified_scope")
     image_count = int((pkt.get("bid_meta") or {}).get("image_count") or 0)
-    visual = _visual(result.get("visual_coverage"), image_count, pkt.get("visual_coverage") or {})
+    visual = _visual(result.get("visual_coverage"), image_count, {})
     visual_ok = bool(visual["visual_ok"])
-    indep = _independence(result, (m.get("extra") or {}).get("writer_session_ref"))
-    sb = pkt.get("scope_boundary") or {}
-    has_tender = bool(pkt.get("has_tender_basis"))
+    image_audit = {"embedded_image_count": image_count, "images_total": image_count, "images_checked": visual["images_checked"], "status": visual["status"], "note": "本地文档解析实际检测内嵌图片计数；未看齐不得放行" if image_count > 0 else "本地文档解析未检测到内嵌图片"}
+    extra_meta = m.get("extra") if isinstance(m.get("extra"), dict) else {}
+    snapshot = extra_meta.get("review_snapshot") if isinstance(extra_meta.get("review_snapshot"), dict) else {}
+    snapshot_writer = snapshot.get("writer_session_ref") or snapshot.get("writer_session") or snapshot.get("writer_session_id") or snapshot.get("source_session_ref") or snapshot.get("source_session") or extra_meta.get("writer_session_ref")
+    indep = _independence(result, snapshot_writer)
+    sb = dict(pkt.get("scope_boundary") or {})
+    sb["has_tender_basis"] = sb["tender_basis_available"] = has_tender
+    if not has_tender and not any("缺少招标依据" in str(x) for x in sb.get("unreviewed_scope") or []):
+        sb["unreviewed_scope"] = [*(sb.get("unreviewed_scope") or []), "缺少招标依据（无招标依据）：仅审稿件内部一致性，不得宣称符合招标要求"]
     unv: list[str] = []
     for x in [*(sb.get("unreviewed_scope") or []), *unv_host]:
         s = str(x).strip()
@@ -562,15 +634,15 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
         if msg not in unv:
             unv.append(msg)
     if image_count > 0 and not visual_ok and not any("视觉核验" in x for x in unv):
-        unv.append(f"内嵌图片未完成视觉核验（已核 {visual['images_checked']}/{image_count}）")
+        unv.append(f"内嵌图片未完成视觉核验（未看图，已核 {visual['images_checked']}/{image_count}）")
     if not has_tender and not any("缺少招标依据" in x for x in unv):
-        unv.append("缺少招标依据：仅审稿件内部一致性，不得宣称符合招标要求")
+        unv.append("缺少招标依据（无招标依据）：仅审稿件内部一致性，不得宣称符合招标要求")
     if not indep["independence_verified"] and not any("待独立复核" in x for x in unv):
         unv.append("待独立复核：未验证独立子代理或干净会话，不得冒充独立盲审")
     scope_complete = not unchecked and not sb.get("excluded_vendors") and not sb.get("excluded_chapters") and not sb.get("only_disqualifiers")
     reasons: list[str] = []
     if not has_tender:
-        reasons.append("缺少招标依据，不得宣称符合招标要求")
+        reasons.append("缺少招标依据（无招标依据），不得宣称符合招标要求")
     if not indep["independence_verified"]:
         reasons.append("待独立复核，不得冒充独立盲审或宣称整本合格")
     if not visual_ok:
@@ -590,7 +662,7 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
         add_anom("NO_TENDER_BASIS", "无招标依据，仅审内部一致性")
     if not scope_complete:
         add_anom("PARTIAL_REVIEW_SCOPE", "仅局部审查，不得宣称整本合格")
-    extra: dict[str, Any] = {"findings": findings, "finding_count": len(findings), "checked_ids": checked_ids, "unchecked_ids": [str(t.get("id") or "") for t in unchecked], "unverified_scope": unv, "visual_coverage": visual, "visual_verified": visual_ok, "independence": indep, "reviewer_session": indep["reviewer_session"], "writer_session": indep["writer_session"], "sessions_distinct": indep["sessions_distinct"], "review_mode": indep["review_mode"], "independent_review": indep["independent_review"], "independence_verified": indep["independence_verified"], "pending_independent_review": indep["pending_independent_review"], "has_tender_basis": has_tender, "tender_basis_available": has_tender, "scope_boundary": sb, "scope_complete": scope_complete, "partial_review": not scope_complete, "evidence_fact_unchanged": True}
+    extra: dict[str, Any] = {"findings": findings, "finding_count": len(findings), "checked_ids": checked_ids, "unchecked_ids": [str(t.get("id") or "") for t in unchecked], "unverified_scope": unv, "visual_coverage": visual, "visual_verified": visual_ok, "image_audit": image_audit, "independence": indep, "reviewer_session": indep["reviewer_session"], "writer_session": indep["writer_session"], "sessions_distinct": indep["sessions_distinct"], "review_mode": indep["review_mode"], "independent_review": indep["independent_review"], "independence_verified": indep["independence_verified"], "pending_independent_review": indep["pending_independent_review"], "has_tender_basis": has_tender, "tender_basis_available": has_tender, "scope_boundary": sb, "scope_complete": scope_complete, "partial_review": not scope_complete, "evidence_fact_unchanged": True}
     if kind == "review.recheck":
         prev = [dict(x) for x in pkt.get("prev_findings") or []]
         decisions = _parse_decisions(result.get("human_decisions") if result.get("human_decisions") is not None else (result.get("dispositions") if result.get("dispositions") is not None else result.get("decisions")))
@@ -656,7 +728,7 @@ def _publish(kind: str, paths: Any, conn: Any, scope: Any, actor: Any, m: dict[s
 
 def _extra(conn: Any, scope: Any, m: dict[str, Any]) -> dict[str, Any]:
     saved = m.get("last_finish_receipt") or {}
-    keys = ("review_kind", "findings", "finding_count", "checked_ids", "unchecked_ids", "unverified_scope", "visual_coverage", "visual_verified", "independence", "reviewer_session", "writer_session", "review_mode", "independent_review", "independence_verified", "pending_independent_review", "has_tender_basis", "tender_basis_available", "scope_boundary", "whole_book_pass_allowed", "compliance_claim_allowed", "claim_reasons", "dispositions", "disposition_counts", "disposition_summary", "human_decisions", "human_decision_count", "evidence_fact_unchanged", "report_path")
+    keys = ("review_kind", "findings", "finding_count", "checked_ids", "unchecked_ids", "unverified_scope", "visual_coverage", "visual_verified", "image_audit", "independence", "reviewer_session", "writer_session", "review_mode", "independent_review", "independence_verified", "pending_independent_review", "has_tender_basis", "tender_basis_available", "scope_boundary", "whole_book_pass_allowed", "compliance_claim_allowed", "claim_reasons", "dispositions", "disposition_counts", "disposition_summary", "human_decisions", "human_decision_count", "evidence_fact_unchanged", "report_path")
     return {k: saved[k] for k in keys if k in saved}
 
 

@@ -39,7 +39,7 @@
 3. 挂上技能：从安装好的 site-packages/skills/ 或发行包 skills/ 里，把 tw-cli、tw-module-a-tender、tw-module-b-vendors、tw-module-c-deviation、tw-module-d-drafting、tw-module-e-review 和可选的 tw-mcp 复制到你自己的 Skills 目录，保留 SKILL.md 和 references/ 目录结构。
 4. 初始化工作区：建一个默认项目目录（比如 ./projects），配置 TW_WORKSPACE_ROOT。v1.1.0 默认零 API，由宿主 Agent 分片接管 `tw work` 任务包即可跑通全 5 大模块，不需要配置模型 Key；只有我明确要用 `--engine api` 后台模型批跑时，才按需设置 TW_MODEL_BASE_URL、TW_MODEL_API_KEY、TW_MODEL_MAIN；如果我要用 OCR 识图，再配 TW_OCR_DOCLING_URL 或 TW_OCR_VISION_URL。不要把 API Key 写进仓库、技能文件或日志里。
 5. 自检：在虚拟环境里运行 tw --version 和 tw --root <工作区目录> --json pack list，确认版本号正确，并且能看到 bidding 和 general 两个内置模板包。
-6. 缺东西就停：如果缺 Python 3.12+、uv/pip、Poppler、模型 Key 或 OCR 地址，别硬装也别猜，直接告诉我「缺什么、会影响哪些功能、下一步怎么补」，等我补完再继续。
+6. 缺东西就停：默认零 API 模式只需要 Python 3.12+、uv/pip 和 Poppler，缺这些（或只有我明确要开 OCR 识图 / `--engine api` 后台批跑时缺对应 OCR 地址或模型 API 配置）别硬装也别猜，直接告诉我「缺什么、会影响哪些功能、下一步怎么补」，等我补完再继续。
 ```
 
 ---
