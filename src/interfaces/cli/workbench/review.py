@@ -11,7 +11,7 @@ import typer
 from core.contracts.workbench_documents import (
     ReviewChecklistExportBody, ReviewRunV12Body, ReviewSanitizeBody, ReviewTargetV12,
 )
-from interfaces.cli.client import CliError, EXIT_INPUT, guard_command
+from interfaces.cli.client import CliError, EXIT_INPUT, atomic_write, guard_command
 from interfaces.cli.workbench.apps import review_app
 from interfaces.cli.workbench.transport import (
     _emit_payload, _local_export_bytes, _read_file, _resolve_task_payload, _rt,
@@ -290,6 +290,39 @@ def review_fresh_check(
         scope, rt.actor(), review_scope=scope_kind, module_id=module,
         file_path=file, max_rounds=max_rounds)
     _emit_payload(payload)
+def _review_agent_prepare(kind: str, file: Path, project: str | None, lot: str | None) -> None:
+    rt = _rt()
+    rt.project_id, rt.lot_id = project, lot
+    if rt.server:
+        raise CliError(f"{kind} 仅支持 --root 本地模式", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+    from core.services.workbench.agent_work import prepare_work
+    from interfaces.cli.envelope import dry_run_enabled
+    out = prepare_work(rt.root, rt.scope(), rt.actor(), engine=rt.engine, kind=kind, file=file,
+                       idempotency_key=rt.idempotency_key, dry_run=dry_run_enabled())
+    if rt.out is not None and out.get("packet") is not None:
+        if dry_run_enabled():
+            out["out_planned"] = str(rt.out)
+        else:
+            out["out_file"] = atomic_write(rt.out, (json.dumps(out["packet"], ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    _emit_payload(out)
+
+
+@review_app.command("blind")
+@guard_command(dry_run_plan=False)
+def review_blind(file: Path = typer.Option(..., "--file", help="盲审规格 JSON 或待审终稿 .docx"),
+                 project: str | None = typer.Option(None, "--project", "-p"),
+                 lot: str | None = typer.Option(None, "--lot", "-l")) -> None:
+    _review_agent_prepare("review.blind", file, project, lot)
+
+
+@review_app.command("recheck")
+@guard_command(dry_run_plan=False)
+def review_recheck(file: Path = typer.Option(..., "--file", help="复审规格 JSON（含 prev_findings 与修订稿）"),
+                   project: str | None = typer.Option(None, "--project", "-p"),
+                   lot: str | None = typer.Option(None, "--lot", "-l")) -> None:
+    _review_agent_prepare("review.recheck", file, project, lot)
+
+
 @review_app.command("scoped-audit")
 def review_scoped_audit(
     bid_docx: Path = typer.Option(..., "--bid-docx", help="技术稿 .docx 路径（严格只读 0-LLM）"),

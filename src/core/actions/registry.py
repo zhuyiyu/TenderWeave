@@ -503,6 +503,12 @@ def default_registry() -> ActionRegistry:
         _spec("work.finish", "核全集并发布领域结果", "lot.mutate", None, None,
               ("work", "finish"), transport="cli_only", cli_only=True, read_only=False,
               supported_engines=("agent", "api")),
+        _spec("review.blind", "独立只读盲审任务包", "review.read", None, None,
+              ("review", "blind"), transport="cli_only", cli_only=True, read_only=True,
+              supported_engines=("agent", "api"), sensitive_fields=("findings", "sources", "tender_basis", "quotes")),
+        _spec("review.recheck", "修订稿复审六态处置", "review.read", None, None,
+              ("review", "recheck"), transport="cli_only", cli_only=True, read_only=True,
+              supported_engines=("agent", "api"), sensitive_fields=("findings", "dispositions", "prev_findings", "quotes")),
     ]
     for spec in specs:
         registry.register(spec)
@@ -590,6 +596,7 @@ AGENT_LOCAL_CLI_PATHS: frozenset[tuple[str, ...]] = frozenset({
     ("outline", "show"), ("outline", "patch"), ("outline", "lock"), ("outline", "adopt"),
     ("gaps", "list"), ("gaps", "answer"), ("gaps", "apply"), ("gaps", "export"), ("gaps", "sync"),
     ("template", "register"), ("template", "plan"), ("template", "confirm"),
+    ("review", "scoped-audit"), ("review", "diff"), ("review", "blind"), ("review", "recheck"),
     ("vendors", "audit-batch"), ("vendors", "list"), ("vendors", "reconcile"), ("vendors", "verify-report"),
     ("vendors", "create"), ("vendors", "assign"), ("vendors", "register-return"), ("vendors", "export-pack"),
     ("vendors", "export-tracker"), ("vendors", "verify"),

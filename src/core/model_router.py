@@ -42,7 +42,7 @@ def client_version() -> str:
     try:
         return metadata.version(_CLIENT_NAME)
     except metadata.PackageNotFoundError:
-        return "1.0.1"
+        return "1.1.0"
 
 
 def sanitize_session_id(raw: str) -> str:

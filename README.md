@@ -2,11 +2,11 @@
 
 干招投标最容易熬夜又最容易翻车的，往往不是方案写不出来，而是**漏看一条星号条款、偏离表和厂家彩页对不上、临交标前才发现承诺函缺了一页**。
 
-**TenderWeave（织标）**是一套开源的 **AI 投标协作工具包**（Skill + `tw` 命令行，v1.0.1）。它不替你瞎编标书，也不做花哨的大屏，而是把你平时办标的规矩拆成一套可核查的流程，直接挂进你正在用的 AI 助手（Hermes、OpenCode、Claude Code 等）里。所有项目资料都留在你自己的电脑或内网目录里，关键拍板一律等你本人点头。
+**TenderWeave（织标）**是一套开源的 **AI 投标协作工具包**（Skill + `tw` 命令行，v1.1.0）。它不替你瞎编标书，也不做花哨的大屏，而是把你平时办标的规矩拆成一套可核查的流程，直接挂进你正在用的 AI 助手（Hermes、OpenCode、Claude Code 等）里。所有项目资料都留在你自己的电脑或内网目录里，关键拍板一律等你本人点头。
 
 > 当前发行版是 **Skill + CLI 最小发行集**（Apache-2.0），不含旧版 Web 前端和额外中间件，装好就能配合 AI 助手开工。
 >
-> **关于模型 API 的当前说明（v1.0.1）**：项目管理、导入导出、三方对照、定向体检、交标取证、PDF 转图合册、红框举证、手改锁定与文件回读等确定性工具**不需要**单独配模型 API；但批量拆标、偏离表自动起草、分章自动撰写与内置 AI 复审目前仍需配置 `TW_MODEL_API_KEY`。面向 WorkBuddy / Cursor / Claude Code 等无独立 API Key 助手的**零 API「Agent 分片接管」双引擎模式**正在 v1.1.0 开发中。
+> **关于模型 API 的说明（v1.1.0）**：默认 `--engine agent` 是零 API 模式，**不需要**配置 `TW_MODEL_API_KEY`；由你的宿主 Agent（Hermes、OpenCode、Claude Code、WorkBuddy 等）分片接管 `tw work` 任务包，即可跑通招标拆解、原厂备料、偏离表、分章撰写与独立复审全 5 大模块，全程不调用模型、视觉、嵌入或远程解析，也不新增 `llm_invocation_logs`。只有明确需要后台模型批跑时，才在子命令前显式加 `--engine api`（见文末折叠块）。
 
 ---
 
@@ -32,12 +32,12 @@
 如果你已经在用 Hermes、OpenCode 或 Claude Code，不用自己一行行敲命令。把下面这段话直接复制发给它，它会按顺序帮你装好、配好并自检；缺什么也会停下来直接告诉你：
 
 ```text
-请帮我安装和配置 TenderWeave（织标）v1.0.1。按下面顺序做，每一步做完简短汇报结果：
+请帮我安装和配置 TenderWeave（织标）v1.1.0。按下面顺序做，每一步做完简短汇报结果：
 
 1. 检查环境：看当前是什么系统（Linux / macOS / Windows），确认 Python >= 3.12、有没有 uv 或 pip，以及有没有装 PDF 工具 Poppler（pdftoppm、pdfinfo、pdftotext）。
-2. 独立安装：新建一个独立的虚拟环境（推荐 .venv），不要装到系统全局 Python。如果当前目录有 tenderweave-1.0.1-py3-none-any.whl 就直接装它；没有的话，去 GitHub Releases（https://github.com/zhuyiyu/TenderWeave/releases）或国内 Gitee 镜像（https://gitee.com/xian-yi/TenderWeave/releases）下载最新安装包再装。
+2. 独立安装：新建一个独立的虚拟环境（推荐 .venv），不要装到系统全局 Python。如果当前目录有 tenderweave-1.1.0-py3-none-any.whl 就直接装它；没有的话，去 GitHub Releases（https://github.com/zhuyiyu/TenderWeave/releases）或国内 Gitee 镜像（https://gitee.com/xian-yi/TenderWeave/releases）下载最新安装包再装。
 3. 挂上技能：从安装好的 site-packages/skills/ 或发行包 skills/ 里，把 tw-cli、tw-module-a-tender、tw-module-b-vendors、tw-module-c-deviation、tw-module-d-drafting、tw-module-e-review 和可选的 tw-mcp 复制到你自己的 Skills 目录，保留 SKILL.md 和 references/ 目录结构。
-4. 初始化工作区：建一个默认项目目录（比如 ./projects），配置 TW_WORKSPACE_ROOT。如果我有独立的 OpenAI 兼容模型接口，再按需设置 TW_MODEL_BASE_URL、TW_MODEL_API_KEY、TW_MODEL_MAIN（当前 v1.0.1 的批量拆标/自动起草/AI 复审需要它；若我暂时没有独立 API Key，先跳过模型变量，照常完成安装与本地工具自检）；如果我要用 OCR 识图，再配 TW_OCR_DOCLING_URL 或 TW_OCR_VISION_URL。不要把 API Key 写进仓库、技能文件或日志里。
+4. 初始化工作区：建一个默认项目目录（比如 ./projects），配置 TW_WORKSPACE_ROOT。v1.1.0 默认零 API，由宿主 Agent 分片接管 `tw work` 任务包即可跑通全 5 大模块，不需要配置模型 Key；只有我明确要用 `--engine api` 后台模型批跑时，才按需设置 TW_MODEL_BASE_URL、TW_MODEL_API_KEY、TW_MODEL_MAIN；如果我要用 OCR 识图，再配 TW_OCR_DOCLING_URL 或 TW_OCR_VISION_URL。不要把 API Key 写进仓库、技能文件或日志里。
 5. 自检：在虚拟环境里运行 tw --version 和 tw --root <工作区目录> --json pack list，确认版本号正确，并且能看到 bidding 和 general 两个内置模板包。
 6. 缺东西就停：如果缺 Python 3.12+、uv/pip、Poppler、模型 Key 或 OCR 地址，别硬装也别猜，直接告诉我「缺什么、会影响哪些功能、下一步怎么补」，等我补完再继续。
 ```
@@ -76,7 +76,7 @@
 
 ### 安装 `tenderweave`
 
-先去下面任一地址下载 `tenderweave-1.0.1-py3-none-any.whl`：
+先去下面任一地址下载 `tenderweave-1.1.0-py3-none-any.whl`：
 
 - GitHub Releases：<https://github.com/zhuyiyu/TenderWeave/releases>
 - Gitee Releases（国内镜像）：<https://gitee.com/xian-yi/TenderWeave/releases>
@@ -88,7 +88,7 @@
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install ./tenderweave-1.0.1-py3-none-any.whl
+python -m pip install ./tenderweave-1.1.0-py3-none-any.whl
 ```
 
 ```powershell
@@ -96,7 +96,7 @@ python -m pip install ./tenderweave-1.0.1-py3-none-any.whl
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install .\tenderweave-1.0.1-py3-none-any.whl
+python -m pip install .\tenderweave-1.1.0-py3-none-any.whl
 ```
 
 如果是从源码安装：
@@ -114,7 +114,7 @@ tw --version
 tw --root ./projects --json pack list
 ```
 
-正常会打印 `织标工作台 · TenderWeave 1.0.1`，并列出 `bidding`（招投标）和 `general`（通用）两个内置模板包。
+正常会打印 `织标工作台 · TenderWeave 1.1.0`，并列出 `bidding`（招投标）和 `general`（通用）两个内置模板包。
 
 ### 建个示例项目试试手
 
@@ -135,26 +135,10 @@ tw --root ./projects --json settings show
 
 ---
 
-## 进阶配置（模型、服务模式与企业扩展）
+## 进阶配置（可选后台批跑、服务模式与企业扩展）
 
-平时直接让 AI 助手调本地 `--root` 目录就行。要自己配模型、开局域网接口、接 MCP 或连企业库，再展开下面几项：
+平时直接让 AI 助手调本地 `--root` 目录就行。需要时再展开下面几项：
 
-<details>
-<summary>模型与 OCR 环境变量</summary>
-
-拆标、撰写、体检这类 AI 命令需要一个 OpenAI 兼容的模型接口。没配时会明确报错提醒，不会用死模板冒充 AI 输出。
-
-```bash
-export TW_MODEL_BASE_URL="http://127.0.0.1:3425/v1"   # OpenAI 兼容接口地址
-export TW_MODEL_API_KEY="<your-api-key>"              # 放环境变量或受保护文件里，别提交到仓库
-export TW_MODEL_MAIN="<model-id>"                     # 主模型；也可按需要配 FAST/EXTRACT/DRAFT/REVIEW 等槽位
-```
-
-Windows PowerShell 用 `$env:TW_MODEL_BASE_URL = "..."` 这种写法。
-
-OCR 视觉识别默认关闭，需要时先在设置里明确开启，再配 `TW_OCR_DOCLING_URL` 或 `TW_OCR_VISION_URL`（`ocr.mode` 支持 `disabled`、`docling_http`、`vision_model`）。
-
-</details>
 
 <details>
 <summary>本地 / 远程服务与可选 MCP 接入</summary>
@@ -199,6 +183,24 @@ python -m pip install ".[oidc]"       # OIDC 统一登录
 
 </details>
 
+<details>
+<summary>可选后台批跑模式（--engine api）与模型/OCR 环境变量</summary>
+
+默认 `--engine agent` 零 API 模式不需要任何模型 Key；只有你明确要用原模型后台批跑时，才在子命令前显式加 `--engine api`，并配置 OpenAI 兼容模型接口：
+
+```bash
+export TW_MODEL_BASE_URL="http://127.0.0.1:3425/v1"   # OpenAI 兼容接口地址
+export TW_MODEL_API_KEY="<your-api-key>"              # 放环境变量或受保护文件里，别提交到仓库
+export TW_MODEL_MAIN="<model-id>"                     # 主模型；也可按需要配 FAST/EXTRACT/DRAFT/REVIEW 等槽位
+tw --root ./projects --json --engine api tender ingest -p PRJ-X -l LOT-01 --file ./招标文件.docx --kind procurement --wait
+```
+
+未配置模型时 `--engine api` 会明确报错提醒，不会用死模板冒充 AI 输出；默认零 API 模式下即使预置了 `TW_MODEL_*` 环境变量也不会发起模型或外网请求。Windows PowerShell 用 `$env:TW_MODEL_BASE_URL = "..."` 这种写法。
+
+OCR 视觉识别默认关闭，需要时先在设置里明确开启，再配 `TW_OCR_DOCLING_URL` 或 `TW_OCR_VISION_URL`（`ocr.mode` 支持 `disabled`、`docling_http`、`vision_model`）。
+
+</details>
+
 ---
 
 ## 安全与数据边界
@@ -207,7 +209,7 @@ python -m pip install ".[oidc]"       # OIDC 统一登录
 - **本地权限与防泄露**：工作区和配置默认用当前用户私有权限（Linux `0700` / `0600`，Windows 私有 ACL）；命令行和日志不打印 API Key 或令牌。输出正文和清单前，会先筛一遍占位符、内部编号和报价信息。
 - **文档与联网防护**：解析 Office 文档前会先做宏和异常压缩包检查；对外请求默认拦截内网地址和云元数据地址，防止误连。
 - **关键动作不越权**：招标范围确认、偏离表锁定（例如 `deviation confirm`）、审批与正式导出必须由人确认，AI 不能自己签字通过。不要把 Token、API Key、密码或个人本地绝对路径写进 Skill 文件或提示词里。
-- **名称说明**：`tw` 是 v1.0.1 唯一的命令行入口，安装包名为 `tenderweave`（`tenderweave-1.0.1-py3-none-any.whl`），环境变量统一以 `TW_` 开头。
+- **名称说明**：`tw` 是 v1.1.0 唯一的命令行入口，安装包名为 `tenderweave`（`tenderweave-1.1.0-py3-none-any.whl`），环境变量统一以 `TW_` 开头。
 
 ---
 
