@@ -86,7 +86,7 @@ def _read_all(path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        raise CliError("会话文件内容损坏，请执行 gaw auth logout --all 后重新登录",
+        raise CliError("会话文件内容损坏，请执行 tw auth logout --all 后重新登录",
                        code="SESSION_FILE_INVALID", exit_code=EXIT_INTERNAL) from exc
     if not isinstance(payload, dict):
         raise CliError("会话文件结构不合法", code="SESSION_FILE_INVALID", exit_code=EXIT_INTERNAL)

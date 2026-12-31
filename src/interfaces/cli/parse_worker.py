@@ -1,4 +1,4 @@
-"""Standalone deep parse worker entrypoint (gaw-parse-worker)."""
+"""Standalone deep parse worker entrypoint (tw-parse-worker)."""
 
 from __future__ import annotations
 

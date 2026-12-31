@@ -212,7 +212,7 @@ class CliContext:
         project = project_id or self.project_id or os.environ.get("GAW_PROJECT_ID")
         lot = lot_id or self.lot_id or os.environ.get("GAW_LOT_ID") or "LOT-01"
         if not project:
-            raise CliError("缺少 --project（或 GAW_PROJECT_ID）", code="INVALID_INPUT",
+            raise CliError("缺少 --project（或 TW_PROJECT_ID）", code="INVALID_INPUT",
                            exit_code=EXIT_INPUT, details={"field": "project_id"})
         return Scope(project_id=project, lot_id=lot)
 
@@ -254,12 +254,12 @@ class CliContext:
 
     def http(self) -> httpx.Client:
         if not self.server:
-            raise CliError("该命令需要 --server（或 GAW_SERVER_URL）", code="SERVER_REQUIRED",
+            raise CliError("该命令需要 --server（或 TW_SERVER_URL）", code="SERVER_REQUIRED",
                            exit_code=EXIT_INPUT)
         if self._http is None:
             token = resolve_token(self.server, token_file=self.token_file, as_human=self.as_human,
                                   session_file=self.session_file)
-            headers = {"Accept": "application/json", "User-Agent": "gaw-cli/v1.4"}
+            headers = {"Accept": "application/json", "User-Agent": "tw-cli/v1.4"}
             if token:
                 headers["Authorization"] = f"Bearer {token}"
             self._http = httpx.Client(
@@ -767,7 +767,7 @@ def resolve_token(
     """Resolve credentials without ever echoing them.
 
     Precedence: explicit human session (when ``--as-human``), then
-    ``GAW_API_TOKEN`` (falling back to ``GAW_AGENT_TOKEN`` injected for
+    ``TW_API_TOKEN`` (falling back to ``TW_AGENT_TOKEN`` injected for
     external Agents) / ``--token-file``, then the stored human session.
     """
     from interfaces.cli.auth_store import get_session
@@ -776,7 +776,7 @@ def resolve_token(
     if as_human:
         session = get_session(origin, session_file=session_file)
         if session is None:
-            raise CliError("未找到人类登录会话，请先执行 gaw auth login-session",
+            raise CliError("未找到人类登录会话，请先执行 tw auth login-session",
                            code="UNAUTHENTICATED", exit_code=EXIT_SECURITY)
         return str(session.get("token") or "") or None
     env_token = os.environ.get("GAW_API_TOKEN", "").strip() or os.environ.get("GAW_AGENT_TOKEN", "").strip()

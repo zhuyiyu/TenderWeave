@@ -77,7 +77,7 @@ def deviation_frame(kind: str = typer.Option("technical", "--kind"),
         payload.update({"quality_gate": "warn",
                         "warnings": [f"本次请求的偏离表（{kind} 域）实际底稿为 0 行，不可视为通过"],
                         "next_actions": [{"action": "tender_ingest",
-                                          "command": "gaw --json tender ingest -p <PRJ> -l <LOT> --file <招标文件> --kind procurement --wait",
+                                          "command": "tw --json tender ingest -p <PRJ> -l <LOT> --file <招标文件> --kind procurement --wait",
                                           "reason": "请先 ingest 有效招标文件拆出条款，再重新执行 deviation frame"}]})
     _emit_payload(payload)
 
@@ -167,7 +167,7 @@ def deviation_confirm(
         params["confirmed_by"] = confirmed_by
     payload = rt.local().workbench.confirm_deviation_settings(scope_obj, rt.actor(), params)
     payload.setdefault("next_actions", [{"action": "deviation_draft", "reason": "确认已生效，可执行草拟",
-                                         "command": f"gaw deviation draft -p {scope_obj.project_id} -l {scope_obj.lot_id} --kind all"}])
+                                         "command": f"tw deviation draft -p {scope_obj.project_id} -l {scope_obj.lot_id} --kind all"}])
     _emit_payload(payload)
 
 
@@ -324,7 +324,7 @@ def deviation_export_xlsx(
     view = _deviation_view(scope)
     revision = int(view.get("revision") or 0)
     if revision < 1:
-        raise CliError("偏离表尚未初始化，请先执行 gaw deviation frame",
+        raise CliError("偏离表尚未初始化，请先执行 tw deviation frame",
                        code="INVALID_STATE", exit_code=EXIT_INPUT)
     body = {"expected_revision": revision, "operation_key": rt.operation_key(), "format": "xlsx",
             "profile": profile, "domain": "technical", "style": "minimal_submission"}

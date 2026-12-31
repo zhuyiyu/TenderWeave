@@ -33,40 +33,18 @@ from interfaces.cli.client import (
     runtime as cli_runtime,
 )
 
-LEGACY_CLI_NAME = "general-agent-workflow"
-LEGACY_HELP = "通用可验证 Agent 工作流 CLI（gaw 兼容入口）"
 TW_BRAND = "织标工作台 · TenderWeave"
-TW_HELP = "织标工作台 · TenderWeave CLI（兼容 gaw 命令）"
-
-
-def _program_name(ctx: typer.Context | None = None) -> str:
-    candidate = ""
-    if ctx is not None:
-        candidate = str(ctx.find_root().info_name or "").strip()
-    if not candidate and sys.argv:
-        candidate = str(sys.argv[0])
-    name = os.path.basename(candidate.replace("\\", "/")).strip().casefold()
-    if name.endswith(".exe"):
-        name = name[:-4]
-    return name
-
-
-def _is_tw_invocation(ctx: typer.Context | None = None) -> bool:
-    return _program_name(ctx) == "tw"
-
-
-def _help_text(ctx: typer.Context | None = None) -> str:
-    return TW_HELP if _is_tw_invocation(ctx) else LEGACY_HELP
+TW_HELP = "织标工作台 · TenderWeave CLI"
 
 
 class BrandCliGroup(CliGroup):
     def format_help(self, ctx: Any, formatter: Any) -> None:
-        self.help = _help_text(ctx)
+        self.help = TW_HELP
         super().format_help(ctx, formatter)
 
 
 app = typer.Typer(
-    cls=BrandCliGroup, add_completion=False, help=LEGACY_HELP
+    cls=BrandCliGroup, add_completion=False, help=TW_HELP
 )
 project_app = typer.Typer(help="项目与标包")
 lot_app = typer.Typer(help="标包管理")
@@ -148,7 +126,7 @@ def main(
     ),
     packs: Path | None = typer.Option(None, "--packs", help="Domain Packs 目录"),
     server: str | None = typer.Option(
-        None, "--server", help="服务端地址（或 GAW_SERVER_URL），与 --root 二选一"
+        None, "--server", help="服务端地址（或 TW_SERVER_URL），与 --root 二选一"
     ),
     token_file: Path | None = typer.Option(None, "--token-file", help="0600 服务令牌文件"),
     session_file: Path | None = typer.Option(None, "--session-file", help="CLI 人类会话文件"),
@@ -186,10 +164,7 @@ def main(
                 installed = package_version("general-agent-workflow")
             except PackageNotFoundError:
                 installed = "1.0.1"
-        if _is_tw_invocation(ctx):
-            console.print(f"{TW_BRAND} {installed}")
-        else:
-            console.print(f"{LEGACY_CLI_NAME} {installed}")
+        console.print(f"{TW_BRAND} {installed}")
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
         console.print(ctx.get_help())

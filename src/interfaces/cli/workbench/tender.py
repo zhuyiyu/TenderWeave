@@ -154,7 +154,7 @@ def tender_view(
         actions = list(payload.get("next_actions") or [])
         actions.insert(0, {
             "action": "tender_ingest",
-            "command": "gaw --json tender ingest -p <PRJ> -l <LOT> --file <招标文件> --kind procurement --wait",
+            "command": "tw --json tender ingest -p <PRJ> -l <LOT> --file <招标文件> --kind procurement --wait",
             "reason": "查出 0 条款/0 章节，请先执行 tender ingest 拆标后再查看",
         })
         payload.update({"quality_gate": "warn", "anomalies": anomalies, "next_actions": actions})

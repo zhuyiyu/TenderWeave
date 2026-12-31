@@ -28,21 +28,21 @@ prompts_app = typer.Typer(help="写作提示词档案")
 
 _COPILOT_RETIRED_MESSAGE = (
     "copilot 命令组已退役，请改用新五模块命令："
-    "gaw --json tender / vendors / deviation / draft / review（参见 gaw-cli 与 gaw-module-a~e Skill）"
+    "tw --json tender / vendors / deviation / draft / review（参见 tw-cli 与 tw-module-a~e Skill）"
 )
 _COPILOT_RETIRED_DETAILS: dict[str, Any] = {
     "retired_group": "copilot",
     "replacement_modules": ["tender", "vendors", "deviation", "draft", "review"],
     "replacement_skills": [
-        "gaw-cli", "gaw-module-a-tender", "gaw-module-b-vendors",
-        "gaw-module-c-deviation", "gaw-module-d-drafting", "gaw-module-e-review",
+        "tw-cli", "tw-module-a-tender", "tw-module-b-vendors",
+        "tw-module-c-deviation", "tw-module-d-drafting", "tw-module-e-review",
     ],
     "next_actions": [
         {
             "actor": "agent",
             "reason": "旧 copilot 本地目标与路由已退役，请按目标改用五模块命令",
             "suggested_command": (
-                "gaw --json review fresh-check -p <project> -l <lot> "
+                "tw --json review fresh-check -p <project> -l <lot> "
                 "--scope chapter --module <module>"
             ),
         }
