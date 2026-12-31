@@ -34,6 +34,93 @@ class VendorBatchMixin:
     _render_preview: Any
     verify_file: Any
 
+    def register_batch( self, scope: Scope, actor: ActorContext, vendor_id: str, *, files: list[tuple[str, bytes]], replaces_file_id: str | None = None, expected_intake_revision: int | None = None, operation_key: str, current_brand: str = "", current_project_code: str = "", current_bidder: str = "", limits: dict[str, int] | None = None, ) -> dict[str, Any]:
+        """Zero-LLM intake: sha256 dedup, subject/brand/project/lot checks, nested work blob, no LLM/preview."""
+        from core.services.workbench.vendor_materials_ops import _bkey, _cmp, _classify, _lot_nums
+        from core.services.workbench.vendor_parts.agent import _ckpt, _insert_vf, lot_context, page_items
+        from core.storage.worldirs import write_work_nested_bytes_atomic
+        if not 1 <= len(files) <= 20 or (replaces_file_id and len(files) != 1):
+            raise InvalidInputError("每批须登记 1 至 20 份文件（替换回稿仅 1 份）", field="files")
+        for name, _ in files:
+            if Path(name).suffix.lower() not in {".docx", ".pdf", ".txt", ".md"} or Path(name).name != name:
+                raise InvalidInputError(f"登记文件名或格式不支持（支持 docx/pdf/txt/md 且不含目录段）: {name}", field="files")
+        limits = limits or self.core.settings.hard_limits()
+        prepared = [self._prepare_vendor_file(name, data, limits) for name, data in files]
+        request = {"vendor_id": vendor_id, "files": [(it["filename"], it["parsed"].sha256) for it in prepared], "replaces": replaces_file_id, "mode": "agent_register"}
+        with self.repo.transaction(scope, actor) as (paths, conn, _repo):
+            previous = self.repo.idempotent(conn, scope, actor, "vendors.batch", operation_key, request)
+            if previous:
+                return previous
+            vrow = conn.execute("SELECT display_name FROM vendor_parties WHERE project_id=? AND lot_id=? AND vendor_id=? AND deleted_at IS NULL", (scope.project_id, scope.lot_id, vendor_id)).fetchone()
+            if vrow is None:
+                raise NotFoundError("原厂不存在", field="vendor_id")
+            if expected_intake_revision is not None:
+                self._check_vendor_intake_revision(conn, scope, vendor_id, int(expected_intake_revision))
+            if replaces_file_id:
+                rrow = conn.execute("SELECT vendor_id FROM vendor_files_v11 WHERE project_id=? AND lot_id=? AND file_id=? ORDER BY revision DESC LIMIT 1", (scope.project_id, scope.lot_id, replaces_file_id)).fetchone()
+                if rrow is None or rrow["vendor_id"] != vendor_id:
+                    raise InvalidInputError("被替换文件不属于该原厂", field="replaces_file_id")
+            ctx = lot_context(conn, scope)
+            cb, cbr, cpc = current_bidder or ctx["bidder_name"], current_brand or ctx["brand"], current_project_code or ctx["project_code"]
+            existing = [dict(r) for r in conn.execute("SELECT file_id, display_name, source_sha256 FROM vendor_files_v11 WHERE project_id=? AND lot_id=? AND state!='superseded'", (scope.project_id, scope.lot_id)).fetchall()]
+            by_sha: dict[str, list[str]] = {}
+            for e in existing:
+                if e["source_sha256"]:
+                    by_sha.setdefault(str(e["source_sha256"]), []).append(str(e["file_id"]))
+            ex = [{"name": str(e["display_name"]), "sha": str(e["source_sha256"] or ""), "nn": _cmp(str(e["display_name"])).casefold(), "bk": _bkey(Path(str(e["display_name"])).stem), "lines": [], "text": ""} for e in existing]
+            clot, batch_id, staged, dups, seen_shas = f"{scope.lot_id} {ctx['lot_name']}", new_id("BAT"), [], [], set()
+            for it in prepared:
+                name, sha = it["filename"], it["parsed"].sha256
+                if sha in by_sha or sha in seen_shas:
+                    dups.append({"filename": name, "sha256": sha, "existing_file_ids": by_sha.get(sha, []), "category": "duplicate", "reason": "摘要与已登记来料一致（含同批重复），跳过建行且不推进 intake_revision"})
+                    continue
+                seen_shas.add(sha)
+                pgs = page_items(name, it["data"], it["parsed"])
+                body = "\n".join(p["text"] for p in pgs if p["text"])
+                only_scan = not bool(body.strip())
+                ext = Path(name).suffix.lower()
+                issue = "SCANNED_PDF_NO_TEXT" if (only_scan and ext == ".pdf") else ("SCANNED_NO_TEXT" if only_scan else "")
+                meta = str(getattr(it["parsed"], "sanitization_notice", "") or "")
+                r = {"name": name, "stem": Path(name).stem, "text": body, "meta": meta, "sha": sha, "read_issue": issue, "nn": _cmp(name).casefold(), "bk": _bkey(Path(name).stem)}
+                cl = _classify(r, ex, [], cb, cbr, cpc, clot)
+                lots = sorted({n for p in pgs for n in _lot_nums(p["text"])})
+                upages = sorted(p["page"] for p in pgs if p["unread"])
+                if only_scan:
+                    cl = {**cl, "pending_review": True, "reason": cl["reason"] if cl["must_reissue"] else "无字扫描件已登记（须宿主 unread 或补可读件）"}
+                staged.append({"it": it, "cl": cl, "only_scan": only_scan, "lots": lots, "upages": upages, "ext": ext})
+            registered, pending_review = [], []
+            if staged or replaces_file_id:
+                conn.execute("INSERT INTO vendor_batches_v11(project_id,lot_id,vendor_id,batch_id,revision,state,received_at,operator) VALUES(?,?,?,?,?,?,?,?)", (scope.project_id, scope.lot_id, vendor_id, batch_id, 1, "received", iso(), actor.operator))
+            for s in staged:
+                it, cl, name = s["it"], s["cl"], s["it"]["filename"]
+                file_id, sdoc, now = new_id("FILE"), new_id("DOC"), iso()
+                skey, ext, mk = source_key(name), s["ext"], normalize_vendor_kind(it["kind"], allow_none=False)
+                sver, sup = next_source_version(conn, scope, skey)
+                inner = ["vendor_returns", f"{file_id}{ext}"]
+                write_work_nested_bytes_atomic(paths, scope.lot_id, inner, it["data"])
+                conn.execute("INSERT INTO sources(project_id,lot_id,source_doc_id,source_key,version,version_label,source_kind,relative_path,origin_label,sha256,ingest_state,ext_json,supersedes_source_doc_id,operator,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (scope.project_id, scope.lot_id, sdoc, skey, sver, f"v{sver}-vendor", "response", f"02_work/{scope.lot_id}/{'/'.join(inner)}", name, it["parsed"].sha256, "registered", json_dump({"material_kind": mk, "intake_mode": "agent_register", "current_bidder": cb, "current_brand": cbr}), sup, actor.operator, now))
+                for i, u in enumerate(it["parsed"].units, 1):
+                    raw = str(u.raw_text or "")
+                    conn.execute("INSERT INTO source_units(project_id,lot_id,source_doc_id,page_or_section,ordinal,raw_text,search_text) VALUES(?,?,?,?,?,?,?)", (scope.project_id, scope.lot_id, sdoc, str(u.page_or_section or f"第{i}页"), i, raw, raw))
+                state = "risk" if (cl["must_reissue"] or s["only_scan"]) else "received"
+                summary = cl["reason"] if state == "risk" else "已登记待核验"
+                vj = {"registration": {"mode": "agent", "batch_id": batch_id, "category": cl["category"], "layer": cl["layer"], "must_reissue": bool(cl["must_reissue"]), "forbidden_cross_use": bool(cl["forbidden_cross_use"]), "reason": cl["reason"], "unread_pages": s["upages"], "only_scan": s["only_scan"]}}
+                _insert_vf(conn, {"project_id": scope.project_id, "lot_id": scope.lot_id, "vendor_id": vendor_id, "file_id": file_id, "batch_id": batch_id, "revision": 1, "display_name": name, "source_doc_id": sdoc, "source_sha256": it["parsed"].sha256, "material_kind": mk, "state": state, "risks_json": json_dump([{"code": "INTAKE_CONFLICT" if cl["must_reissue"] else "SCAN_UNREAD", "summary": summary}]) if state == "risk" else "[]", "risk_summary": summary if state == "risk" else None, "replaces_file_id": replaces_file_id, "operator": actor.operator, "created_at": now, "verification_json": json_dump(vj)})
+                entry = {"file_id": file_id, "source_doc_id": sdoc, "source_version": int(sver), "filename": name, "sha256": it["parsed"].sha256, "material_kind": mk, "state": state, "category": cl["category"], "must_reissue": bool(cl["must_reissue"]), "forbidden_cross_use": bool(cl["forbidden_cross_use"]), "pending_review": bool(cl["pending_review"] or state == "risk"), "only_scan": s["only_scan"], "unread_pages": s["upages"], "lot_nums": s["lots"], "reason": summary, "reasons": cl.get("reasons") or []}
+                (pending_review if entry["pending_review"] else registered).append(entry)
+            intake = int(self.repo.state(conn, scope)["intake_revision"])
+            if staged or replaces_file_id:
+                intake = int(self.repo.bump(conn, scope, "intake_revision"))
+            if replaces_file_id:
+                conn.execute("UPDATE vendor_files_v11 SET state='superseded' WHERE project_id=? AND lot_id=? AND file_id=? AND state!='failed'", (scope.project_id, scope.lot_id, replaces_file_id))
+            receipt = self.repo.create_task(conn, scope, actor, kind="vendor_verify", zone_id=f"vendors:{vendor_id}", operation_key=operation_key, subject=("batch", batch_id), result={"batch_id": batch_id, "intake_revision": intake, "state": "completed", "mode": "agent_register", "invocation_log_ids": []})
+            all_f = registered + pending_review
+            out = {"ok": True, "batch_id": batch_id, "task_id": receipt["task_id"], "state": "completed", "mode": "agent_register", "llm_invocations_added": 0, "invocation_log_ids": [], "vendor_id": vendor_id, "file_id": all_f[0]["file_id"] if len(all_f) == 1 else None, "file_ids": [x["file_id"] for x in all_f], "source_doc_id": all_f[0]["source_doc_id"] if len(all_f) == 1 else None, "registered_files": registered, "pending_review_files": pending_review, "duplicate_files": dups, "deduplicated_count": len(dups), "registered_count": len(staged), "intake_revision": intake, "revision": intake, "intake_unchanged": not bool(staged or replaces_file_id), "vendor_name": str(vrow["display_name"]), "next_actions": [{"type": "work_prepare", "reason": "对已登记回稿发包核验", "command": f"tw --json work prepare -p {scope.project_id} -l {scope.lot_id} --kind vendors.verify --source-doc-id {all_f[0]['source_doc_id'] if all_f else '<DOC>'}"}]}
+            self.repo.remember(conn, scope, actor, "vendors.batch", operation_key, request, out, receipt["task_id"])
+        _ckpt(paths)
+        return out
+
+
     def add_batch(
         self,
         scope: Scope,
@@ -47,6 +134,9 @@ class VendorBatchMixin:
         allow_rule_fallback: bool = False,
         limits: dict[str, int] | None = None,
     ) -> dict[str, Any]:
+        from core.services.outbound_http import active_engine
+        if active_engine() == "agent":
+            return self.register_batch(scope, actor, vendor_id, files=files, replaces_file_id=replaces_file_id, expected_intake_revision=expected_intake_revision, operation_key=operation_key, limits=limits)
         if not 1 <= len(files) <= 20:
             raise InvalidInputError("每批必须上传 1 至 20 份文件", field="files")
         request = {

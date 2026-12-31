@@ -39,6 +39,7 @@ class WorkDomain:
     reuse_parts: Callable[..., dict[str, dict[str, Any]]] | None = None
     publish_domain: Callable[..., dict[str, Any]] | None = None
     read_extra: Callable[..., dict[str, Any]] | None = None
+    source_optional: bool = False
 
 DOMAINS: dict[str, WorkDomain] = {}
 
@@ -67,6 +68,21 @@ def _map_chapters(ordered: list[tuple[int, dict[str, Any]]]) -> list[dict[str, A
     return chapters
 
 register_work_domain(WorkDomain("tender.map", "tender.map/1", _validate_map_item, _map_chapters))
+
+_DOMAINS_READY = False
+
+def _ensure_domains() -> None:
+    global _DOMAINS_READY
+    if _DOMAINS_READY:
+        return
+    _DOMAINS_READY = True
+    from core.services.workbench.tender import agent as _tender_agent
+    from core.services.workbench.vendor_parts import agent as _vendor_agent
+    _ = (_tender_agent, _vendor_agent)
+
+def supported_kinds() -> list[str]:
+    _ensure_domains()
+    return sorted(DOMAINS)
 
 @contextmanager
 def _readonly_scope(projects_root: Path, scope: Scope, actor: ActorContext):
@@ -242,9 +258,15 @@ def _packet_out(pkt: dict[str, Any] | None, m: dict[str, Any], engine: str, dry_
             "rework_part_ids": [p["part"] for p in parts if not p.get("reused")],
             "packet": pkt, "packet_path": path, "next_actions": nxt, "side_effects": dict(_NO_SIDE)}
 
+def _opt_source(domain: WorkDomain, conn: Any, paths: Any, scope: Scope, file: Path | None, source_doc_id: str | None, *, kind: str):
+    if domain.source_optional and file is None and source_doc_id is None:
+        return "scope-snapshot.txt", b"", None
+    return _load_source(conn, paths, scope, file, source_doc_id, kind=kind)
+
 def prepare_work(projects_root: Path, scope: Scope, actor: ActorContext, *, engine: str, kind: str | None = None, run: str | None = None, part: str | None = None,
                  file: Path | None = None, source_doc_id: str | None = None, parts_count: int | None = None, units_per_part: int | None = None,
                  idempotency_key: str | None = None, dry_run: bool = False, supplement_run: str | None = None) -> dict[str, Any]:
+    _ensure_domains()
     repo = WorkbenchRepository(projects_root)
     if run:
         with _readonly_scope(projects_root, scope, actor) as (paths, conn, _):
@@ -262,11 +284,11 @@ def prepare_work(projects_root: Path, scope: Scope, actor: ActorContext, *, engi
                 raise InvalidStateError("任务包内容摘要校验失败（可能被篡改）", details={"part": target})
             return _packet_out(pkt, m, engine, dry_run, meta["state"], paths)
     if not kind or kind not in DOMAINS:
-        raise InvalidInputError(f"首次 work prepare 需指定已接入的 --kind（当前支持：{', '.join(sorted(DOMAINS))}）", field="kind")
+        raise InvalidInputError(f"首次 work prepare 需指定已接入的 --kind（当前支持：{', '.join(supported_kinds())}）", field="kind")
     domain = DOMAINS[kind]
     if dry_run:
         with _readonly_scope(projects_root, scope, actor) as (paths, conn, _):
-            fn, data, ref = _load_source(conn, paths, scope, file, source_doc_id, kind=kind)
+            fn, data, ref = _opt_source(domain, conn, paths, scope, file, source_doc_id, kind=kind)
             if domain.prepare_hook is not None:
                 chunks, info = domain.prepare_hook(fn, data, parts_count, units_per_part, conn, scope, {"supplement_run": supplement_run, "dry_run": True})
             else:
@@ -284,7 +306,7 @@ def prepare_work(projects_root: Path, scope: Scope, actor: ActorContext, *, engi
         if idempotency_key and (replay := _check_idem(conn, scope, _CMD_PREPARE, idempotency_key, prep_req)):
             return {**replay, "ok": True, "dry_run": False}
         run_id = "R-" + uuid.uuid4().hex[:16].upper()
-        fn, data, ref = _load_source(conn, paths, scope, file, source_doc_id, kind=kind)
+        fn, data, ref = _opt_source(domain, conn, paths, scope, file, source_doc_id, kind=kind)
         extra_kw = {"supplement_run": supplement_run, "dry_run": False, "run_id": run_id}
         if domain.prepare_hook is not None:
             chunks, info = domain.prepare_hook(fn, data, parts_count, units_per_part, conn, scope, extra_kw)
@@ -372,6 +394,7 @@ def apply_work(projects_root: Path, scope: Scope, actor: ActorContext, *, result
     run_id, part_id = str(result.get("run") or cli_run or ""), str(result.get("part") or cli_part or "")
     if not run_id or not part_id:
         raise InvalidInputError("apply 需明确 run 与 part（在结果 JSON 或 --run/--part 中提供）")
+    _ensure_domains()
     repo = WorkbenchRepository(projects_root)
     cm = _readonly_scope(projects_root, scope, actor) if dry_run else _rw_tx(repo, scope, actor)
     with cm as (paths, conn, _):
@@ -390,7 +413,7 @@ def apply_work(projects_root: Path, scope: Scope, actor: ActorContext, *, result
         if not result.get("input_digest") or result["input_digest"] != meta["input_digest"]:
             raise StaleRevisionError("input_digest 与派发分片不匹配（错片/错标包/旧片拒收）", details={"reason": "input_digest_mismatch", "part": part_id})
         dom = DOMAINS[m["kind"]]
-        body = {k: result.get(k) for k in ("items", "skipped", "unread", "epoch", "input_digest", "requirements", "diff", "timeline")}
+        body = {k: result.get(k) for k in ("items", "skipped", "unread", "epoch", "input_digest", "requirements", "diff", "timeline", "candidates", "gaps", "matches")}
         cdig = digest({"run": run_id, "part": part_id, "body": body})
         ikey = idempotency_key or f"auto:{run_id}:{part_id}:{cdig}"
         req_obj = {"action": "work.apply", "run": run_id, "part": part_id, "candidate_digest": cdig}
@@ -466,6 +489,7 @@ def _fin_next(scope: Scope, root: Path) -> list[dict[str, Any]]:
             {"type": "human_scope_confirm", "reason": "由具名自然人核对条款与未读缺口后确认招标范围（tender confirm-scope）", "suggested_command": ccmd, "command": ccmd}]
 
 def finish_work(projects_root: Path, scope: Scope, actor: ActorContext, *, run_id: str, engine: str, idempotency_key: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+    _ensure_domains()
     repo = WorkbenchRepository(projects_root)
     cm = _readonly_scope(projects_root, scope, actor) if dry_run else _rw_tx(repo, scope, actor)
     with cm as (paths, conn, _):
@@ -539,6 +563,7 @@ def _ws(m: dict[str, Any]) -> str:
     return "published" if m["state"] == "published" else ("ready" if all(p["state"] == "accepted" for p in m["parts"]) else "needs_agent")
 
 def status_work(projects_root: Path, scope: Scope, actor: ActorContext, *, run_id: str | None, engine: str) -> dict[str, Any]:
+    _ensure_domains()
     with _readonly_scope(projects_root, scope, actor) as (paths, conn, _):
         if not run_id:
             rows = conn.execute("SELECT receipt_json FROM workbench_commands WHERE project_id=? AND lot_id=? AND command=? ORDER BY created_at DESC LIMIT 50", (scope.project_id, scope.lot_id, _CMD_RUN)).fetchall()

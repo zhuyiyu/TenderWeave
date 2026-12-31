@@ -179,6 +179,22 @@ def vendors_export_tracker(
     _emit_payload(result)
 
 
+@vendors_app.command("register-return")
+def vendors_register_return( project: str | None = typer.Option(None, "--project", "-p"), lot: str | None = typer.Option(None, "--lot", "-l"), vendor_id: str = typer.Option(..., "--vendor"), files: list[Path] = typer.Option([], "--file", help="回稿文件，可重复传入"), dir: Path | None = typer.Option(None, "--dir", help="回稿目录（读取 docx/pdf/txt/md）"), replaces_file_id: str | None = typer.Option(None, "--replaces-file-id"), expected_intake_revision: int | None = typer.Option(None, "--expected-intake-revision"), bidder_name: str | None = typer.Option(None, "--bidder-name", help="当前投标主体全称（用于专用授权主体校验）"), brand: str | None = typer.Option(None, "--brand", help="当前投标品牌（用于品牌冲突校验）"), ) -> None:
+    rt = _rt()
+    if rt.server:
+        raise CliError("vendors register-return 仅支持 --root 本地零 API 登记", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+    scope = rt.scope(project, lot)
+    paths = list(files or [])
+    if dir is not None:
+        if not dir.is_dir() or dir.is_symlink():
+            raise CliError("--dir 不存在或为符号链接", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+        paths += sorted(p for p in dir.rglob("*") if p.is_file() and not p.is_symlink() and not p.name.startswith(".") and p.suffix.lower() in {".docx", ".pdf", ".txt", ".md"})
+    if not paths:
+        raise CliError("请通过 --file 或 --dir 提供至少一份回稿文件", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+    payload = rt.local().workbench.register_vendor_batch( scope, rt.actor(), vendor_id, files=[_read_file(p) for p in paths], replaces_file_id=replaces_file_id, expected_intake_revision=expected_intake_revision, operation_key=rt.operation_key(), current_bidder=bidder_name or "", current_brand=brand or "")
+    _emit_payload(payload)
+
 @vendors_app.command("upload-return")
 def vendors_upload_return(
     project: str | None = typer.Option(None, "--project", "-p"),
@@ -285,6 +301,50 @@ def vendors_verify(
         scope, rt.actor(), pack_file=pack_file, tracker_file=tracker_file, vendor_id=vendor))
 
 
+def _reconcile_db_aware(rt, scope, vendor_dir: Path | None, bid_docx: Path | None, user_checklist: Path | None) -> dict:
+    import tempfile
+    from core.services.workbench.repository import json_load
+    from core.services.workbench.vendor_parts.agent import _LATEST_VF, _clean_txt, lot_evidence_ledger
+    from core.services.workbench.vendor_reconcile import reconcile_vendor_materials
+    from core.storage.db import open_project_readonly
+    _paths, conn = open_project_readonly(rt.root, scope.project_id)
+    tmp = tempfile.TemporaryDirectory(prefix="tw-reconcile-vendor-")
+    eff_dir = vendor_dir
+    materialized = 0
+    try:
+        rows = [dict(r) for r in conn.execute(f"SELECT vf.* {_LATEST_VF} ORDER BY vf.vendor_id, vf.file_id", (scope.project_id, scope.lot_id)).fetchall()]
+        by_fid_text, unread_files = {}, []
+        for r in rows:
+            fid = str(r["file_id"])
+            vj = json_load(r["verification_json"], {}) or {}
+            reg = vj.get("registration") if isinstance(vj.get("registration"), dict) else {}
+            if reg.get("unread_pages") or reg.get("only_scan"):
+                unread_files.append({"file_id": fid, "vendor_id": str(r["vendor_id"]), "display_name": r["display_name"], "state": r["state"], "unread_pages": reg.get("unread_pages") or [], "only_scan": bool(reg.get("only_scan"))})
+            txts = [_clean_txt(su[0]) for su in conn.execute("SELECT raw_text FROM source_units WHERE project_id=? AND lot_id=? AND source_doc_id=? ORDER BY ordinal", (scope.project_id, scope.lot_id, r["source_doc_id"])).fetchall()]
+            body = "\n".join(t for t in txts if t)
+            if body.strip():
+                by_fid_text[fid] = body
+        if vendor_dir is None and by_fid_text:
+            vdir = Path(tmp.name)
+            for fid, body in by_fid_text.items():
+                (vdir / f"{fid}.txt").write_text(body, encoding="utf-8")
+            eff_dir, materialized = vdir, len(by_fid_text)
+        led = lot_evidence_ledger(conn, scope)
+        per_fid_ev = {fid: lot_evidence_ledger(conn, scope, file_id=fid) for fid in {str(r["file_id"]) for r in rows}}
+        payload = reconcile_vendor_materials(root=rt.root, project_id=scope.project_id, lot_id=scope.lot_id, vendor_dir=eff_dir, bid_docx=bid_docx, user_checklist=user_checklist)
+    finally:
+        tmp.cleanup()
+        conn.close()
+    for it in payload.get("items") or []:
+        vs = str(it.get("vendor_source") or "")
+        matched_fid = next((fid for fid in by_fid_text if vs.startswith(f"{fid}.txt")), None)
+        ids = per_fid_ev.get(matched_fid or "", {})
+        it["evidence_ids"] = ids.get("active_evidence_ids") or ([e["evidence_id"] for e in led["active_evidence"] if e["req_id"] == it.get("req_id")])
+        it["stale_evidence_ids"] = ids.get("invalidated_evidence_ids") or [e["evidence_id"] for e in led["stale_evidence"] if e["req_id"] == it.get("req_id")]
+    payload["vendor_request_list"] = [v for v in payload.get("vendor_request_list") or [] if v.get("status") == "not_received"]
+    payload.update({"evidence_ledger": led, "registered_unread_files": unread_files, "db_materialized_vendor_files": materialized, "engine": "agent_local_readonly"})
+    return payload
+
 @vendors_app.command("reconcile")
 def vendors_reconcile(
     project: str | None = typer.Option(None, "--project", "-p"),
@@ -296,7 +356,7 @@ def vendors_reconcile(
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     del json_output
-    from core.services.workbench.vendor_reconcile import reconcile_vendor_materials, render_markdown_report
+    from core.services.workbench.vendor_reconcile import render_markdown_report
 
     rt = _rt()
     if rt.server:
@@ -317,8 +377,7 @@ def vendors_reconcile(
         protected.append((rt.root.expanduser().resolve() / scope.project_id / "project.db").resolve())
         if any(resolved_out == p or (resolved_out.exists() and p.exists() and resolved_out.samefile(p)) for p in protected):
             raise CliError("--out 不得覆盖自拟清单、投标稿、厂商材料或数据库（只查不改）", code="OUTPUT_OVERWRITE_FORBIDDEN", exit_code=EXIT_INPUT)
-    payload = reconcile_vendor_materials(root=rt.root, project_id=scope.project_id, lot_id=scope.lot_id,
-                                         vendor_dir=vendor_dir, bid_docx=bid_docx, user_checklist=user_checklist)
+    payload = _reconcile_db_aware(rt, scope, vendor_dir, bid_docx, user_checklist)
     if resolved_out is not None:
         existed = resolved_out.exists()
         text = render_markdown_report(payload) if resolved_out.suffix.lower() in {".md", ".markdown", ".txt"} else json.dumps(payload, ensure_ascii=False, indent=2)

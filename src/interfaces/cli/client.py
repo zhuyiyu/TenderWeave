@@ -708,14 +708,16 @@ def _guard_agent_mode(cli_path: tuple[str, ...], label: str) -> None:
     nxt = [
         {"type": "explicit_engine_api", "label": "显式在子命令前加 --engine api 走原模型批跑（会调用已配置模型）",
          "engine": "api", "cli_path": list(cli_path)},
-        {"type": "use_work_packet", "label": "章节结构映射可改用 tw --root <dir> --json work prepare --kind tender.map"},
+        {"type": "use_work_packet", "label": "拆标/选型/回稿核验可改用 tw work prepare --kind <supported_kinds>"},
     ]
+    from core.services.workbench.agent_work import supported_kinds
+    kinds = supported_kinds()
     raise CliError(
         f"命令 {label} 暂未接入零 API（--engine agent）模式；未执行任何模型或外网调用，也绝不自动切换付费 API",
         code="AGENT_COMMAND_UNSUPPORTED", exit_code=EXIT_INPUT,
         details={"engine": "agent", "cli_path": list(cli_path), "work_state": "agent_not_integrated",
-                 "supported_kinds": ["tender.map"],
-                 "hint": "可在子命令前显式加 --engine api 使用原模型 API 批跑，或等待后续切片接入零 API 模式；纯结构映射可用 tw work prepare --kind tender.map",
+                 "supported_kinds": kinds,
+                 "hint": f"可在子命令前显式加 --engine api 使用原模型 API 批跑；零 API 任务包支持 --kind {', '.join(kinds)}（用 tw work prepare/apply/finish）",
                  "next_actions": nxt},
     )
 

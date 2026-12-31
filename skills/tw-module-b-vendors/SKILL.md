@@ -20,6 +20,8 @@ description: "B 厂商、选型与原厂备料：九维查漏、要求—来料�
 
 ## 执行命令
 
+默认零 API（`--engine agent` 默认开启，全程零外网、零模型调用；宿主 Agent 自身推理，不使用模型槽位，不写 `llm_invocation_logs`）：先跑九维选型 `work prepare --kind vendors.match` → 人工确认后 `vendors create`/`vendors assign --confirm` → `vendors register-return` 零 API 来料登记（sha256 去重、查主体/品牌/项目/标段）→ `work prepare --kind vendors.verify` 发包核验 → `vendors verify-report` 回读证据 ID 与失效台账。仅当用户显式要求模型批跑时才传 `--engine api` 走旧路径（如 `upload-return` 默认 agent 模式拒绝并提示 `--engine api`）。
+
 方法纪律：按九维查漏——产品资料、资质能力、配置清单、偏离表及原文、授权、服务维保、实施方案、人员业绩、报价配合；内部另列由谁出具、谁供素材、谁签章、是否已入稿。做“要求—来料—入稿”三方对照，状态分未收到、收到未入稿、已入稿不符、已满足、无法判断；用户指定必留项不删，**已收未入稿归编标人漏插、不催厂**，只对确实需厂商处理的事项建议催料；**对外催料/发函前必须先获用户确认**。产品上限、可选配置与本次实配分开，系列上限不能证明实配。
 
 - 厂商与备料单（本地限定）：
@@ -30,17 +32,27 @@ tw --json vendors assign -p PRJ-X -l LOT-01 --vendor V-1 --req-ids R1,R2 --confi
 tw --json vendors export-pack -p PRJ-X -l LOT-01 --mode request --out ./备料单.docx
 tw --json vendors export-tracker -p PRJ-X -l LOT-01 --out ./核对表.xlsx
 ```
-- 回稿解析与核验（上传/报告查看需模型或视觉；导出与 verify 为本地限定 / 本地 0-LLM）：
+- 零 API 选型与回稿证据闭环（默认 `tw work` 节奏，宿主完成推理后 `--input` 提交，绝不自动建厂或覆写既有清单）：
 ```bash
-tw --json vendors upload-return -p PRJ-X -l LOT-01 --vendor V-1 --file ./回稿.docx --wait
+tw --json work prepare -p PRJ-X -l LOT-01 --kind vendors.match
+tw --json work apply -p PRJ-X -l LOT-01 --input ./match_result.json
+tw --json work finish -p PRJ-X -l LOT-01 --run R-XXXX
+tw --json vendors create -p PRJ-X -l LOT-01 --name "原厂A"
+tw --json vendors assign -p PRJ-X -l LOT-01 --vendor V-1 --req-ids R1,R2 --confirm
+tw --json vendors register-return -p PRJ-X -l LOT-01 --vendor V-1 --file ./回稿.docx --bidder-name "甲公司" --brand H3C
+tw --json work prepare -p PRJ-X -l LOT-01 --kind vendors.verify --source-doc-id DOC-XXXX
+tw --json work apply -p PRJ-X -l LOT-01 --input ./verify_result.json
+tw --json work finish -p PRJ-X -l LOT-01 --run R-YYYY
 tw --json vendors verify-report -p PRJ-X -l LOT-01 --vendor V-1
 tw --json vendors verify -p PRJ-X -l LOT-01 --pack-file ./备料单.docx --tracker-file ./核对表.xlsx
 ```
+  - `vendors.match` 需先 `tender confirm-scope` 确认招标范围；返回 `candidates`（系统编号 `VMC-xxx`）、`nine_dim_checklist` 九维清单、`missing_items`、`prep_suggestions`（待人确认），不改 `vendor_parties`/`vendor_assignments_v11`；用户自拟清单仅只读保留在 `kept_user_checklist`。严格校验 `dimension` 九维、`model`/`vendor_name`/`reason`/`material_kind`/`owner`/`missing`；伪造 `candidate_id`、越界条款、漏片退出 `2`。
+  - `register-return` 零 LLM 登记并落受管原件，`duplicate_files` 去重不推进 `intake_revision`；主体/品牌/项目编号/标段冲突件进 `pending_review_files`（`must_reissue`）。`vendors.verify` 前须先 `register-return`（`--file` 或 `--source-doc-id` 指向已登记回稿），按厂商×版本×页段×关联条款发包；扫描无字页（`unread_expected=true`）只准放 `unread`；`quote` 逐字出自当页，`satisfied` 严格核型号、数值单位与达标、有效期（不早于投标截止）、`issuer` 与原厂主体一致、项目编号/标段/投标主体一致、检测报告不被承诺函替代、实配不被系列上限冒替——任一适用性错误整片拒收退出 `2`。合格证据落 `evidences`（稳定 `EVD-...` ID）与 `coverage_refs`/`verified_facts`，冲突/待核单列 `conflicts_pending_human`，换厂自动作废旧证据并在 `verify-report`/`work status`/`reconcile` 回读 `invalidated_evidence`。
 - 三方对照标准命令（本地 0-LLM，仅 `--root`，只读不改；先看 `counts` 五态计数与 `summary_zh`）：
 ```bash
 tw --root ./projects --json --fields counts,summary_zh,quality_gate vendors reconcile -p PRJ-X -l LOT-01 --vendor-dir ./厂商来料 --bid-docx ./在编投标稿.docx --user-checklist ./自拟催料单.md --out ./三方对照.md
 ```
-  - 五态：`not_received`（未收到，唯一进入 `vendor_request_list` 催料，对外催料前须用户确认）、`received_not_in_bid`（收到未入稿，归编标人漏插不催厂）、`in_bid_evidence_mismatch`（已入稿不符）、`satisfied`（已满足）、`undetermined`（无法判断；未传 `--vendor-dir` 不误判未收到、不误催）；每项含 `req_id/clause_path/status/vendor_source/bid_location/owner/next_action`。
+  - 不传 `--vendor-dir` 时自动物化库内已登记可读来料对照并附 `evidence_ledger`/`evidence_ids`/`stale_evidence_ids`/`registered_unread_files`（只有扫描无字件时标 `undetermined` 不误催）。五态：`not_received`（未收到，唯一进入 `vendor_request_list` 催料，对外催料前须用户确认）、`received_not_in_bid`（收到未入稿，归编标人漏插不催厂）、`in_bid_evidence_mismatch`（已入稿不符）、`satisfied`（已满足）、`undetermined`（无法判断；未传 `--vendor-dir` 不误判未收到、不误催）；每项含 `req_id/clause_path/status/vendor_source/bid_location/owner/next_action`。
   - 自拟催料单（md/txt/docx）全部原文保留在 `user_must_keep`（绝不删除），另列 `ownership_disputes`/`missing_from_checklist`/`duplicate_in_checklist`；默认零落盘，`--out` 不覆盖输入/数据库（冲突、路径穿越、空 `--vendor-dir` 均退出码 `2`）。
 - 材料批次与函件批填（本地 0-LLM）：
 ```bash

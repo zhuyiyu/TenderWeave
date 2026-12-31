@@ -113,7 +113,14 @@ class VendorOpsMixin:
             raise
 
     def vendor_view(self, scope: Scope, actor: ActorContext, **kwargs) -> dict[str, Any]:
-        return self.vendors.view(scope, actor, **kwargs)
+        out = self.vendors.view(scope, actor, **kwargs)
+        from core.services.outbound_http import active_engine
+        if active_engine() == "agent":
+            from core.services.workbench.vendor_parts.agent import lot_evidence_ledger
+            with self.repo.open_readonly(scope, actor) as (_, conn, _):
+                led = lot_evidence_ledger(conn, scope, vendor_id=kwargs.get("vendor_id"))
+            out["evidence_ledger"] = led
+        return out
 
     def create_vendor(self, scope: Scope, actor: ActorContext, *, name: str, operation_key: str) -> dict[str, Any]:
         return self.vendors.create_vendor(scope, actor, name=name, operation_key=operation_key)
@@ -128,6 +135,10 @@ class VendorOpsMixin:
         limits: dict[str, int] | None = None,
         **kwargs,
     ) -> dict[str, Any]:
+        from core.services.outbound_http import active_engine
+        if active_engine() == "agent":
+            return self.vendors.register_batch(scope, actor, vendor_id, files=kwargs["files"], replaces_file_id=kwargs.get("replaces_file_id"),
+                                               expected_intake_revision=kwargs.get("expected_intake_revision"), operation_key=kwargs["operation_key"], limits=limits)
         if not allow_rule_fallback:
             self._ai_gate("vendor_verify", scope, actor, "classification")
         with self.repo.heavy():
@@ -136,6 +147,17 @@ class VendorOpsMixin:
             )
         self._sync_rag_index(scope, actor, f"vendor:{kwargs.get('operation_key', '')}")
         return self._fallback_receipt(scope, actor, "vendor_verify", result) if allow_rule_fallback else result
+
+    def register_vendor_batch(
+        self, scope: Scope, actor: ActorContext, vendor_id: str, *, files: list[tuple[str, bytes]],
+        replaces_file_id: str | None = None, expected_intake_revision: int | None = None,
+        operation_key: str, current_brand: str = "", current_project_code: str = "", current_bidder: str = "",
+    ) -> dict[str, Any]:
+        return self.vendors.register_batch(
+            scope, actor, vendor_id, files=files, replaces_file_id=replaces_file_id,
+            expected_intake_revision=expected_intake_revision, operation_key=operation_key,
+            current_brand=current_brand, current_project_code=current_project_code, current_bidder=current_bidder,
+        )
 
     def dispose_vendor_file(self, scope: Scope, actor: ActorContext, file_id: str, body) -> dict[str, Any]:
         prepared = None
@@ -181,7 +203,12 @@ class VendorOpsMixin:
         return result
 
     def confirm_assignments(self, scope: Scope, actor: ActorContext, body) -> dict[str, Any]:
-        return self.vendors.confirm_assignments(scope, actor, body)
+        out = self.vendors.confirm_assignments(scope, actor, body)
+        from core.services.outbound_http import active_engine
+        if active_engine() == "agent":
+            from core.services.workbench.vendor_parts.agent import run_stale_sweep_tx
+            out["stale_sweep"] = run_stale_sweep_tx(self.repo, scope, actor)
+        return out
 
     def vendor_checklist(
         self,
@@ -341,7 +368,12 @@ class VendorOpsMixin:
         )
 
     def bulk_assign(self, scope: Scope, actor: ActorContext, body) -> dict[str, Any]:
-        return self.vendors.bulk_assign(scope, actor, body)
+        out = self.vendors.bulk_assign(scope, actor, body)
+        from core.services.outbound_http import active_engine
+        if active_engine() == "agent":
+            from core.services.workbench.vendor_parts.agent import run_stale_sweep_tx
+            out["stale_sweep"] = run_stale_sweep_tx(self.repo, scope, actor)
+        return out
 
     def verify_vendor_file(
         self,
@@ -353,6 +385,14 @@ class VendorOpsMixin:
         expected_file_revision: int | None = None,
         allow_rule_fallback: bool = False,
     ) -> dict[str, Any]:
+        from core.services.outbound_http import active_engine
+        if active_engine() == "agent":
+            raise InvalidInputError(
+                "零 API 模式回稿核验请用宿主驱动任务包：tw work prepare --kind vendors.verify（或 workbench 核验任务包），当前 verify_file 单文件 LLM 核验需显式 --engine api",
+                code="AGENT_VERIFY_USE_WORK", field="file_id",
+                details={"kind": "vendors.verify", "next_actions": [
+                    {"type": "work_prepare", "command": f"tw --json work prepare -p {scope.project_id} -l {scope.lot_id} --kind vendors.verify --source-doc-id <已登记DOC>"}]},
+            )
         return self.vendors.verify_file(
             scope,
             actor,
@@ -363,4 +403,13 @@ class VendorOpsMixin:
         )
 
     def vendor_file_view(self, scope: Scope, actor: ActorContext, file_id: str, revision: int | None = None):
-        return self.vendors.file_view(scope, actor, file_id, revision)
+        out = self.vendors.file_view(scope, actor, file_id, revision)
+        from core.services.outbound_http import active_engine
+        if active_engine() == "agent":
+            from core.services.workbench.vendor_parts.agent import lot_evidence_ledger
+            with self.repo.open_readonly(scope, actor) as (_, conn, _):
+                led = lot_evidence_ledger(conn, scope, file_id=file_id)
+            out.update({"evidence_ids": led["active_evidence_ids"], "active_evidence": led["active_evidence"],
+                        "stale_evidence": led["stale_evidence"], "invalidated_evidence": led["invalidated_evidence"],
+                        "evidence_ledger": led})
+        return out
