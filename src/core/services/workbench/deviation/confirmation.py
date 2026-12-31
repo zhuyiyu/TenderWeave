@@ -437,7 +437,7 @@ def build_confirmation_required(scope: Scope, status: dict[str, Any], *, kind: s
         detail = "尚未完成拆标范围确认" if operation_kind == SCOPE_KIND else "尚未完成四项人工确认"
     else:
         detail = _DETAILS.get(reason) or f"原确认已失效（{reason}，确认时基线 {status.get('confirmed_baseline_revision')} → 当前基线 {status.get('baseline_revision')}），需重新确认"
-    cmd = f"gaw deviation confirm -p {scope.project_id} -l {scope.lot_id} --template-mode supply_template --table-kind both --scope all --caliber zero_deviation_draft"
+    cmd = f"tw deviation confirm -p {scope.project_id} -l {scope.lot_id} --template-mode supply_template --table-kind both --scope all --caliber zero_deviation_draft"
     reopened = status.get("reopened_scope")
     changed = status.get("changed_req_ids")
     details = {"reason": reason, "operation_kind": operation_kind,

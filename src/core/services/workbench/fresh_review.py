@@ -352,7 +352,7 @@ class FreshReviewService:
             next_actions.append({
                 "actor": "human" if needs_human else "agent",
                 "command": (f"人工处理复检发现（章节 {module_id or '全本'}）" if needs_human
-                            else f"gaw draft rewrite --module {module_id or '<MID>'}"),
+                            else f"tw draft rewrite --module {module_id or '<MID>'}"),
                 "reason": ("存在需人工拍板或已锁定对象；锁定段严禁自动改写" if needs_human
                            else "仅修复 auto_fixable 客观缺陷后再次执行 fresh-check"),
             })

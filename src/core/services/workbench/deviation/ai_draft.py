@@ -75,7 +75,7 @@ def _apply_draft_gate(
     ):
         actions.append({
             "action": "deviation_draft",
-            "command": f"gaw --json deviation draft -p {project_id} -l {lot_id} --kind {kind} --resume --wait",
+            "command": f"tw --json deviation draft -p {project_id} -l {lot_id} --kind {kind} --resume --wait",
             "reason": "单批超时或未完成批次已留待续跑，继续完成剩余条款后再核验",
         })
     payload["next_actions"] = actions

@@ -393,13 +393,13 @@ def _source_rejection_reason(exc: DomainError) -> str:
 def _next_actions_for(report: Mapping[str, Any], scope: Scope) -> list[dict[str, Any]]:
     if report.get("has_conflicts"):
         return [
-            {"action": "confirm_conflict_and_apply_addendum", "actor": "human", "reason": "外部查证与现行招标基线冲突，请人工确认后另走既有补遗命令更新基线", "suggested_command": f"gaw --json tender addendum-apply -p {scope.project_id} -l {scope.lot_id} --addendum <ADDENDUM_ID>"},
-            {"action": "confirm_conflict_and_patch_timeline", "actor": "human", "reason": "外部查证与现行招标时间线冲突，请人工确认后另走既有时间线命令更新基线", "suggested_command": f"gaw --json tender timeline -p {scope.project_id} -l {scope.lot_id} --set-json '<JSON>'"},
+            {"action": "confirm_conflict_and_apply_addendum", "actor": "human", "reason": "外部查证与现行招标基线冲突，请人工确认后另走既有补遗命令更新基线", "suggested_command": f"tw --json tender addendum-apply -p {scope.project_id} -l {scope.lot_id} --addendum <ADDENDUM_ID>"},
+            {"action": "confirm_conflict_and_patch_timeline", "actor": "human", "reason": "外部查证与现行招标时间线冲突，请人工确认后另走既有时间线命令更新基线", "suggested_command": f"tw --json tender timeline -p {scope.project_id} -l {scope.lot_id} --set-json '<JSON>'"},
         ]
     if int(report.get("pending_verify_count") or 0) > 0:
-        return [{"action": "verify_external_excerpt_source", "actor": "human", "reason": "仅网页摘录尚未核验，需人工核验并登记本地来源后复核，不得视为已核验", "suggested_command": f"gaw --json source register --project {scope.project_id} --lot {scope.lot_id} --doc-id <DOC_ID> --source-key <KEY> --path <PATH> --operation-key <KEY>"}]
+        return [{"action": "verify_external_excerpt_source", "actor": "human", "reason": "仅网页摘录尚未核验，需人工核验并登记本地来源后复核，不得视为已核验", "suggested_command": f"tw --json source register --project {scope.project_id} --lot {scope.lot_id} --doc-id <DOC_ID> --source-key <KEY> --path <PATH> --operation-key <KEY>"}]
     if int(report.get("recommended_exit_code") or 0) == EXIT_NEEDS_REVIEW:
-        return [{"action": "review_external_compare_findings", "actor": "human", "reason": "存在未匹配或无法确定的查证项，请人工核对后处理", "suggested_command": f"gaw --json tender view -p {scope.project_id} -l {scope.lot_id}"}]
+        return [{"action": "review_external_compare_findings", "actor": "human", "reason": "存在未匹配或无法确定的查证项，请人工核对后处理", "suggested_command": f"tw --json tender view -p {scope.project_id} -l {scope.lot_id}"}]
     return []
 
 

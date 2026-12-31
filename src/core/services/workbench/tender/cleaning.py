@@ -245,7 +245,7 @@ def _detect_separated_tech_spec(chapters: Sequence[dict[str, Any]], requirements
             "technical_requirement_count": len(technical_reqs),
         },
         "recommended_action": {
-            "command": "gaw tender ingest --kind procurement <技术规范书文件>",
+            "command": "tw tender ingest --kind procurement <技术规范书文件>",
             "hint": "检测到运营商/政企分离式技术规范书，请补充导入独立技术规范书附件后重新生成偏离表",
         },
     }

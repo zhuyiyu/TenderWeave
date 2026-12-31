@@ -62,7 +62,7 @@ def _bundled_wheel_files(packs_dir: Path) -> frozenset[Path]:
         return frozenset()
     if packs_dir.absolute() != install_dir / "packs":
         return frozenset()
-    for dist in metadata.Distribution.discover(name="general-agent-workflow", path=[str(install_dir)]):
+    for dist in metadata.Distribution.discover(name="tenderweave", path=[str(install_dir)]):
         if not dist.read_text("WHEEL"):
             continue
         files = {Path(entry) for entry in dist.files or ()}

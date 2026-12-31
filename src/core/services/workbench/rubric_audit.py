@@ -236,7 +236,7 @@ class RubricAuditService:
             else:
                 next_actions.append({
                     "actor": "agent",
-                    "command": f"gaw draft rewrite --module {module_id}",
+                    "command": f"tw draft rewrite --module {module_id}",
                     "reason": "按 strengthen_hint 定点补强评分细则落地点后再次 audit-rubric",
                 })
         with self.repo.transaction(scope, actor) as (_paths, conn, _repo):

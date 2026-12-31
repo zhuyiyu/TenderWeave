@@ -467,7 +467,7 @@ def _tender_coverage_probe(
         actions.append(
             {
                 "actor": "agent",
-                "command": "gaw tender extract-chapter",
+                "command": "tw tender extract-chapter",
                 "reason": "补抽缺失 ★/▲/# 关键条款并重新核对符号守恒",
             }
         )
@@ -504,7 +504,7 @@ def _tender_coverage_probe(
         actions.append(
             {
                 "actor": "agent",
-                "command": "gaw tender extract-chapter",
+                "command": "tw tender extract-chapter",
                 "reason": "根据 unmatched_lines 逐行补抽未入库条款",
             }
         )
@@ -523,7 +523,7 @@ def _tender_coverage_probe(
         actions.append(
             {
                 "actor": "human",
-                "command": "gaw tender view",
+                "command": "tw tender view",
                 "reason": "抽查未命中残余行是否包含需补抽的实质条款",
             }
         )
@@ -677,7 +677,7 @@ def _load_active_deviation_template(conn, scope: Scope, domain: str, applicable:
 
 
 def _executable_sheet_actions(raw_actions: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
-    """Map sheet_structure human-readable follow-ups to real executable gaw commands."""
+    """Map sheet_structure human-readable follow-ups to real executable tw commands."""
     actions: list[dict[str, Any]] = []
     for item in raw_actions or []:
         if not isinstance(item, Mapping):
@@ -685,13 +685,13 @@ def _executable_sheet_actions(raw_actions: Sequence[Mapping[str, Any]] | None) -
         reason = str(item.get("reason") or "")
         actor = str(item.get("actor") or "human")
         if "模板" in reason:
-            command = "gaw deviation template-show"
+            command = "tw deviation template-show"
         elif "工作簿" in reason or "工作表" in reason:
-            command = "gaw deviation verify --file <偏离表.xlsx>"
+            command = "tw deviation verify --file <偏离表.xlsx>"
         elif "主表" in reason or "数据行" in reason or "缺失列" in reason:
-            command = "gaw deviation draft --kind technical --resume"
+            command = "tw deviation draft --kind technical --resume"
         else:
-            command = "gaw deviation verify --file <偏离表.xlsx>"
+            command = "tw deviation verify --file <偏离表.xlsx>"
         actions.append({"actor": actor, "command": command, "reason": reason})
     return actions
 
@@ -727,7 +727,7 @@ def validate_deviation_workbook_bytes(
         anomaly_item = anomaly("OFFICE_SCHEMA_ERROR", evidence=f"导出工作簿回读失败：{type(exc).__name__}")
         action_item = {
             "actor": "human",
-            "command": "gaw deviation export-xlsx --out <偏离表.xlsx>",
+            "command": "tw deviation export-xlsx --out <偏离表.xlsx>",
             "reason": "导出工作簿无法回读，请重新导出后核验",
         }
         return _result([anomaly_item], [action_item], details=base_details)
@@ -781,7 +781,7 @@ def validate_deviation_workbook_bytes(
             actions.append(
                 {
                     "actor": "agent",
-                    "command": "gaw deviation draft --kind technical --resume",
+                    "command": "tw deviation draft --kind technical --resume",
                     "reason": "补齐偏离主表实质应答后重新导出并核验，目标文件未发布",
                 }
             )
@@ -842,7 +842,7 @@ class WorkbenchVerifyService:
                 actions.append(
                     {
                         "actor": "agent",
-                        "command": "gaw tender ingest --kind procurement --file <招标文件>",
+                        "command": "tw tender ingest --kind procurement --file <招标文件>",
                         "reason": "重新拆分章节并确认章节树结构",
                     }
                 )
@@ -877,7 +877,7 @@ class WorkbenchVerifyService:
                     actions.append(
                         {
                             "actor": "human",
-                            "command": "gaw tender ingest --kind procurement --file <独立技术规范书.docx>",
+                            "command": "tw tender ingest --kind procurement --file <独立技术规范书.docx>",
                             "reason": "请补充上传独立技术规范书，否则技术需求域为空",
                         }
                     )
@@ -892,7 +892,7 @@ class WorkbenchVerifyService:
                     actions.append(
                         {
                             "actor": "agent",
-                            "command": "gaw tender extract-chapter",
+                            "command": "tw tender extract-chapter",
                             "reason": "提取技术规范章节并重新归类 technical 域",
                         }
                     )
@@ -917,7 +917,7 @@ class WorkbenchVerifyService:
                     actions.append(
                         {
                             "actor": "agent",
-                            "command": "gaw tender ingest --kind procurement --file <扫描版招标文件.pdf>",
+                            "command": "tw tender ingest --kind procurement --file <扫描版招标文件.pdf>",
                             "reason": "使用 DeepSeek 视觉 OCR 重新识别扫描页",
                         }
                     )
@@ -934,7 +934,7 @@ class WorkbenchVerifyService:
                     actions.append(
                         {
                             "actor": "agent",
-                            "command": "gaw tender ingest --kind procurement --file <扫描版招标文件.pdf>",
+                            "command": "tw tender ingest --kind procurement --file <扫描版招标文件.pdf>",
                             "reason": "使用 DeepSeek 视觉 OCR 重新识别扫描页",
                         }
                     )
@@ -949,7 +949,7 @@ class WorkbenchVerifyService:
                     actions.append(
                         {
                             "actor": "agent",
-                            "command": "gaw tender warnings",
+                            "command": "tw tender warnings",
                             "reason": "处理未解决的 ★/▲ 关键条款告警",
                         }
                     )
@@ -967,7 +967,7 @@ class WorkbenchVerifyService:
                 actions.append(
                     {
                         "actor": "agent",
-                        "command": 'gaw tender timeline --set-json \'{"bid_deadline":"YYYY-MM-DD"}\'',
+                        "command": 'tw tender timeline --set-json \'{"bid_deadline":"YYYY-MM-DD"}\'',
                         "reason": "补充投标截止时间",
                     }
                 )
@@ -1125,7 +1125,7 @@ class WorkbenchVerifyService:
                 actions.append(
                     {
                         "actor": "agent",
-                        "command": "gaw tender ingest --kind procurement --file <招标文件>",
+                        "command": "tw tender ingest --kind procurement --file <招标文件>",
                         "reason": "先导入并拆分当前标段招标条款，再生成并核验偏离表",
                     }
                 )
@@ -1142,7 +1142,7 @@ class WorkbenchVerifyService:
                 actions.append(
                     {
                         "actor": "human",
-                        "command": "gaw tender view",
+                        "command": "tw tender view",
                         "reason": "核实并修正域未知条款的 technical/commercial 归属后重新核验",
                     }
                 )
@@ -1193,7 +1193,7 @@ class WorkbenchVerifyService:
                         actions.append(
                             {
                                 "actor": "agent",
-                                "command": f"gaw deviation draft --kind {d} --resume",
+                                "command": f"tw deviation draft --kind {d} --resume",
                                 "reason": f"补齐{d_label}偏离表当前条款版本的实质应答并重新核验",
                             }
                         )
@@ -1220,7 +1220,7 @@ class WorkbenchVerifyService:
                     actions.append(
                         {
                             "actor": "agent",
-                            "command": f"gaw deviation draft --kind {marker_domain} --resume",
+                            "command": f"tw deviation draft --kind {marker_domain} --resume",
                             "reason": f"补齐 {req_id} 同域关键条款应答并重新核验",
                         }
                     )
@@ -1228,7 +1228,7 @@ class WorkbenchVerifyService:
             actions.append(
                 {
                     "actor": "agent",
-                    "command": f"gaw deviation draft --kind {domain} --resume",
+                    "command": f"tw deviation draft --kind {domain} --resume",
                     "reason": "清洗比较符/工单腔并重新执行 deviation verify",
                 }
             )
@@ -1403,7 +1403,7 @@ class WorkbenchVerifyService:
                         actions.append(
                             {
                                 "actor": "human",
-                                "command": "gaw deviation verify --file <偏离表.xlsx>",
+                                "command": "tw deviation verify --file <偏离表.xlsx>",
                                 "reason": "发现核对公式但缺少清单结构，请修复工作簿后重新核验",
                             }
                         )
@@ -1460,7 +1460,7 @@ class WorkbenchVerifyService:
                 actions.append(
                     {
                         "actor": "agent",
-                        "command": f"gaw deviation draft --kind {draft_kind} --resume",
+                        "command": f"tw deviation draft --kind {draft_kind} --resume",
                         "reason": (
                             f"在主表「{main_sheet}」投标应答列补齐对应招标要求列的实质参数与响应内容后重新导出，"
                             "再执行 deviation verify --file 核验"
@@ -1486,7 +1486,7 @@ class WorkbenchVerifyService:
             actions.append(
                 {
                     "actor": "human",
-                    "command": "gaw deviation export-xlsx --out <偏离表.xlsx>",
+                    "command": "tw deviation export-xlsx --out <偏离表.xlsx>",
                     "reason": "文件检查异常已阻断，严禁静默跳过；请重新导出后核验",
                 }
             )
@@ -1663,7 +1663,7 @@ class WorkbenchVerifyService:
                     actions.append(
                         {
                             "actor": "agent",
-                            "command": "gaw assets audit-reuse",
+                            "command": "tw assets audit-reuse",
                             "reason": "清理第三方痕迹或重新出具资产后再绑定",
                         }
                     )
@@ -1885,9 +1885,9 @@ class WorkbenchVerifyService:
                 {
                     "actor": "agent",
                     "command": (
-                        f"gaw draft rewrite --module {module_id} --block-id <BLOCK_ID> --apply --wait --reason <理由>"
+                        f"tw draft rewrite --module {module_id} --block-id <BLOCK_ID> --apply --wait --reason <理由>"
                         if module_id
-                        else "gaw draft rewrite --module <MID> --block-id <BLOCK_ID> --apply --wait --reason <理由>"
+                        else "tw draft rewrite --module <MID> --block-id <BLOCK_ID> --apply --wait --reason <理由>"
                     ),
                     "reason": "清理内部编号/工单腔/违规括号并复核数值锚点",
                 }

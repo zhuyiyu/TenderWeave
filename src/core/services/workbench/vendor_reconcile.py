@@ -707,7 +707,7 @@ def reconcile_vendor_materials(
     out["anomalies"] = anomalies
     out["next_actions"] = [] if counts["total"] else [
         {"action": "tender_ingest",
-         "command": "gaw --json tender ingest -p <PRJ> -l <LOT> --file <招标文件> --kind procurement --wait",
+         "command": "tw --json tender ingest -p <PRJ> -l <LOT> --file <招标文件> --kind procurement --wait",
          "reason": "库内 0 招标要求，请先执行 tender ingest 拆标并导入要求后再做三方对照"}
     ]
     out["summary_zh"], out["counts"] = summary_zh, counts

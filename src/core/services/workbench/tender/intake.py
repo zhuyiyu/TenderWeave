@@ -186,18 +186,18 @@ def scan_tender_directory(dir_path: str | os.PathLike[str]) -> dict[str, Any]:
     if groups or empty_files:
         quality_gate = "warn"
         for g in groups:
-            next_actions.append({"action": "confirm_intake_files", "code": g["code"], "files": g["files"], "command": "gaw --json tender intake --dir <确认后目录>",
+            next_actions.append({"action": "confirm_intake_files", "code": g["code"], "files": g["files"], "command": "tw --json tender intake --dir <确认后目录>",
                                  "reason": f"{g['reason']}；只需确认上述列出的歧义文件，其余无歧义文件无需重复确认"})
         if empty_files:
-            next_actions.append({"action": "replace_empty_files", "files": empty_files, "command": "gaw --json tender intake --dir <替换空文件后目录>",
+            next_actions.append({"action": "replace_empty_files", "files": empty_files, "command": "tw --json tender intake --dir <替换空文件后目录>",
                                  "reason": "存在 0 字节空文件，不可作为招标依据，请重新提供非空有效文件后重扫"})
     elif not tender_files:
         quality_gate = "warn"
         anomalies.append({"code": "NO_TENDER_BASIS_CANDIDATE", "severity": "warning", "evidence": "未发现明确的招标文件角色候选"})
-        next_actions.append({"action": "provide_tender_files", "command": "gaw --json tender intake --dir <招标目录>", "reason": "请放入招标文件或指定角色后再拆标；待审投标稿不可作招标依据"})
+        next_actions.append({"action": "provide_tender_files", "command": "tw --json tender intake --dir <招标目录>", "reason": "请放入招标文件或指定角色后再拆标；待审投标稿不可作招标依据"})
     else:
         quality_gate = "pass"
-        next_actions.append({"action": "confirm_then_ingest", "files": tender_files, "command": "gaw --json tender ingest -p <PRJ> -l <LOT> --file <招标文件> --kind procurement --wait",
+        next_actions.append({"action": "confirm_then_ingest", "files": tender_files, "command": "tw --json tender ingest -p <PRJ> -l <LOT> --file <招标文件> --kind procurement --wait",
                              "reason": "文件角色与标段无歧义，经人工确认后可登记或拆标"})
     warnings = ([f"目录深度超过安全上限 {MAX_DEPTH} 层，已截断 {len(depth_truncated)} 个子目录（未读目录需分层处理）：{', '.join(depth_truncated[:5])}"] if depth_truncated else []) + ([f"有 {len(unreadable_dirs)} 个目录不可读或未扫描，请检查权限"] if unreadable_dirs else [])
     if warnings:

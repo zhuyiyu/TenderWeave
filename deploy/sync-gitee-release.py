@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -23,6 +24,57 @@ import urllib.parse
 import urllib.request
 
 USER_AGENT = "tenderweave-release-mirror/1.0"
+REDACTED = "[REDACTED]"
+MAX_ERROR_DETAIL_LEN = 400
+
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|token)\s+[A-Za-z0-9._~+/=%-]{3,}")
+_AUTH_HEADER_RE = re.compile(r"(?i)(\"?authorization\"?\s*[=:]\s*[\"']?)[^&\s,;\"'}]+")
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)(\"?(?:access_token|token|password|secret|api_key|apikey)\"?\s*[=:]\s*[\"']?)([^&\s,;\"'}]+)"
+)
+_URL_USERINFO_RE = re.compile(r"(https?://)[^/@\s:]+:[^/@\s]+@")
+
+
+class ApiError(RuntimeError):
+    """Sanitized API/upload error carrying HTTP status when available."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = status_code
+
+
+class UploadAssetError(ApiError):
+    """Raised when a single attachment upload fails (never includes raw credentials)."""
+
+
+def _token_variants(token: str | None) -> list[str]:
+    raw = (token or "").strip()
+    if not raw:
+        return []
+    variants = {
+        raw,
+        urllib.parse.quote(raw, safe=""),
+        urllib.parse.quote(raw),
+        urllib.parse.quote_plus(raw),
+    }
+    return sorted((v for v in variants if len(v) >= 3), key=len, reverse=True)
+
+
+def redact_sensitive(text: object, token: str | None = None, max_len: int = MAX_ERROR_DETAIL_LEN) -> str:
+    """Redact tokens/authorization values and bound output length for safe logging."""
+    s = str(text if text is not None else "")
+    effective_token = token if token is not None else os.environ.get("GITEE_TOKEN", "")
+    for variant in _token_variants(effective_token):
+        s = re.sub(re.escape(variant), REDACTED, s, flags=re.IGNORECASE)
+    s = _AUTH_SCHEME_RE.sub(REDACTED, s)
+    s = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}{REDACTED}", s)
+    s = _SENSITIVE_KV_RE.sub(lambda m: f"{m.group(1)}{REDACTED}", s)
+    s = _URL_USERINFO_RE.sub(f"\\1{REDACTED}@", s)
+    s = " ".join(s.split())
+    if max_len > 0 and len(s) > max_len:
+        s = s[: max(0, max_len - 1)] + "…"
+    return s
 
 
 def api_request(
@@ -42,9 +94,24 @@ def api_request(
         headers["Content-Type"] = "application/json"
         body = json.dumps(data).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        return resp.status, json.loads(raw) if raw.strip() else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw) if raw.strip() else None
+    except urllib.error.HTTPError as exc:
+        try:
+            detail_raw = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            detail_raw = ""
+        detail = redact_sensitive(detail_raw, token)
+        raise ApiError(
+            f"HTTP {exc.code} for {method} {redact_sensitive(url, token)}: {detail}",
+            status_code=exc.code,
+        ) from None
+    except urllib.error.URLError as exc:
+        raise ApiError(
+            f"Connection error for {method} {redact_sensitive(url, token)}: {redact_sensitive(exc.reason, token)}"
+        ) from None
 
 
 def wait_for_tag(
@@ -85,10 +152,13 @@ def ensure_release(
     existing = None
     try:
         _, existing = api_request("GET", tag_url, token, timeout=30)
-    except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"GET release by tag failed HTTP {exc.code}: {detail}") from exc
+    except (ApiError, urllib.error.HTTPError) as exc:
+        status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+        if status_code != 404:
+            raise ApiError(
+                f"GET release by tag failed HTTP {status_code}: {redact_sensitive(exc, token)}",
+                status_code=status_code,
+            ) from None
 
     if existing and existing.get("id"):
         release_id = existing["id"]
@@ -159,13 +229,24 @@ def upload_asset(
     ]
     proc = subprocess.run(cmd, input=cfg, text=True, capture_output=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"curl upload failed for {file_path.name}: rc={proc.returncode} {proc.stderr.strip()[:300]}")
+        raise UploadAssetError(
+            f"curl upload failed for {file_path.name}: rc={proc.returncode} {redact_sensitive(proc.stderr, token)}"
+        )
     lines = proc.stdout.rsplit("\n", 1)
     body = lines[0] if len(lines) == 2 else ""
     code = lines[-1].strip()
     if code not in ("200", "201"):
-        raise RuntimeError(f"Upload {file_path.name} returned HTTP {code}: {body[:400]}")
-    return json.loads(body) if body.strip() else {}
+        raise UploadAssetError(
+            f"Upload {file_path.name} returned HTTP {code}: {redact_sensitive(body, token)}",
+            status_code=int(code) if code.isdigit() else None,
+        )
+    try:
+        return json.loads(body) if body.strip() else {}
+    except json.JSONDecodeError:
+        raise UploadAssetError(
+            f"Upload {file_path.name} returned non-JSON response: {redact_sensitive(body, token)}",
+            status_code=int(code),
+        ) from None
 
 
 def _asset_size(item: dict) -> int | None:
@@ -178,19 +259,59 @@ def _asset_size(item: dict) -> int | None:
         return None
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Sync release assets to Gitee Releases")
-    parser.add_argument("--tag", required=True, help="Release tag (e.g. v1.0.1)")
-    parser.add_argument("--dir", required=True, help="Directory containing release asset files")
-    parser.add_argument("--body", default="", help="Release description markdown")
-    parser.add_argument("--wait-tag", type=int, default=120, help="Seconds to wait for tag on Gitee")
-    args = parser.parse_args()
+def _is_name_conflict(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status == 409:
+        return True
+    text = redact_sensitive(exc, max_len=2000).lower()
+    return bool(
+        status == 400
+        and any(marker in text for marker in ("already exists", "conflict", "duplicate", "同名", "已存在"))
+    )
 
-    token = os.environ.get("GITEE_TOKEN", "").strip()
-    if not token:
-        print("GITEE_TOKEN is required", file=sys.stderr)
-        return 1
 
+def _delete_old_assets(list_url: str, token: str, old_items: list[dict], name: str) -> None:
+    for old in old_items:
+        old_id = old.get("id")
+        if old_id is not None:
+            api_request("DELETE", f"{list_url}/{old_id}", token, timeout=30)
+            print(f"Removed old attachment {name} (id={old_id})", flush=True)
+
+
+def _sync_single_asset(
+    base: str,
+    owner: str,
+    repo: str,
+    release_id: int,
+    file_path: pathlib.Path,
+    token: str,
+    list_url: str,
+    old_items: list[dict],
+) -> None:
+    """Sync one asset without losing pre-existing attachments on transient failures.
+
+    Default order: upload new attachment first, then delete only the pre-existing
+    same-name attachment IDs captured before the upload. If Gitee rejects the upload
+    due to a same-name conflict (HTTP 409 / conflict message), fallback to
+    deleting only this filename's old IDs and retrying the upload once.
+    """
+    print(f"Uploading {file_path.name} ({file_path.stat().st_size} bytes)...", flush=True)
+    try:
+        upload_asset(base, owner, repo, release_id, file_path, token)
+    except Exception as exc:
+        if not _is_name_conflict(exc):
+            raise
+        print(
+            f"Same-name conflict for {file_path.name}; replacing only this file's old attachment(s)...",
+            flush=True,
+        )
+        _delete_old_assets(list_url, token, old_items, file_path.name)
+        upload_asset(base, owner, repo, release_id, file_path, token)
+    else:
+        _delete_old_assets(list_url, token, old_items, file_path.name)
+
+
+def _run(args: argparse.Namespace, token: str) -> int:
     owner = os.environ.get("GITEE_OWNER", "xian-yi").strip() or "xian-yi"
     repo = os.environ.get("GITEE_REPO", "TenderWeave").strip() or "TenderWeave"
     base = os.environ.get("GITEE_API_BASE", "https://gitee.com/api/v5").rstrip("/")
@@ -217,23 +338,28 @@ def main() -> int:
     _, existing_assets = api_request("GET", list_url, token, timeout=30)
     existing_by_name: dict[str, list[dict]] = {}
     for item in existing_assets or []:
-        existing_by_name.setdefault(str(item.get("name") or ""), []).append(item)
+        if isinstance(item, dict):
+            existing_by_name.setdefault(str(item.get("name") or ""), []).append(item)
 
     for file_path in files:
-        for old in existing_by_name.get(file_path.name, []):
-            old_id = old.get("id")
-            if old_id is not None:
-                api_request("DELETE", f"{list_url}/{old_id}", token, timeout=30)
-                print(f"Removed old attachment {file_path.name} (id={old_id})", flush=True)
-        print(f"Uploading {file_path.name} ({file_path.stat().st_size} bytes)...", flush=True)
-        upload_asset(base, owner, repo, release_id, file_path, token)
+        _sync_single_asset(
+            base,
+            owner,
+            repo,
+            release_id,
+            file_path,
+            token,
+            list_url,
+            list(existing_by_name.get(file_path.name, [])),
+        )
 
     # Read-back verification: every expected asset must exist exactly once with
     # a matching size when the API reports one.
     _, final_assets = api_request("GET", list_url, token, timeout=30)
     final_by_name: dict[str, list[dict]] = {}
     for item in final_assets or []:
-        final_by_name.setdefault(str(item.get("name") or ""), []).append(item)
+        if isinstance(item, dict):
+            final_by_name.setdefault(str(item.get("name") or ""), []).append(item)
 
     missing: list[str] = []
     duplicates: list[str] = []
@@ -274,6 +400,34 @@ def main() -> int:
         )
     )
     return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync release assets to Gitee Releases")
+    parser.add_argument("--tag", required=True, help="Release tag (e.g. v1.0.1)")
+    parser.add_argument("--dir", required=True, help="Directory containing release asset files")
+    parser.add_argument("--body", default="", help="Release description markdown")
+    parser.add_argument("--wait-tag", type=int, default=120, help="Seconds to wait for tag on Gitee")
+    args = parser.parse_args()
+
+    token = os.environ.get("GITEE_TOKEN", "").strip()
+    if not token:
+        print("GITEE_TOKEN is required", file=sys.stderr)
+        return 1
+
+    try:
+        return _run(args, token)
+    except urllib.error.HTTPError as exc:
+        try:
+            detail_raw = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            detail_raw = ""
+        detail = redact_sensitive(detail_raw, token)
+        print(f"ERROR: HTTP {exc.code} upload/request failed: {detail}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"ERROR: {redact_sensitive(exc, token)}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
