@@ -147,20 +147,26 @@ def _build_chapter_map(units: list[Any], *, procurement_word: bool = False) -> l
     return entries
 
 def _domain_for_requirement(ai: Any, unit: Any = None) -> str:
+    section = str(getattr(ai, "section_path", "") or "")
+    unit_path = str(getattr(unit, "chapter_path", "") or "") if unit is not None else ""
+    if re.search(r"技术附件|技术规格附件|技术参数附件|技术指标附件|技术需求附件", f"{section} {unit_path}"):
+        return "technical"
     text = " ".join(str(getattr(ai, name, "") or "") for name in ("section_path", "title", "source_quote"))
     if unit is not None:
         text += " " + str(getattr(unit, "raw_text", "") or "")
     tech_object = re.search(
-        r"服务器|存储|交换机|路由器|防火墙|网关|算力|GPU|NPU|虚拟化|云平台|集群|双活|容灾|国产化|信创|"
+        r"服务器|存储|交换机|路由器|防火墙|网关|算力|GPU|NPU|虚拟化|云平台|平台|集群|双活|容灾|国产化|信创|"
         r"操作系统|数据库|中间件|加密|国密|接口|协议|带宽|吞吐|并发|时延|延迟|架构|安全设备|软件平台|终端|"
-        r"Gbps|Mbps|Tbps|vCPU|IOPS|GB|TB|PB|\d+\s*核",
+        r"端口|电源|风扇|模块|板卡|槽位|转发率|包转发|管理口|热插拔|光模块|线缆|链路|"
+        r"Gbps|Mbps|Tbps|Mpps|vCPU|IOPS|GB|TB|PB|\d+\s*核",
         text)
     quantified = re.search(
-        r"\d+(?:\.\d+)?\s*(?:Gbps|Mbps|Tbps|核|vCPU|GB|TB|PB|IOPS|ms|μs|U|W|口|端口|台|套|路|节点|%)",
+        r"\d+(?:\.\d+)?\s*(?:Gbps|Mbps|Tbps|Mpps|GE|核|vCPU|GB|TB|PB|IOPS|ms|μs|U|W|口|端口|台|套|路|节点|%)",
         text)
-    tech_action = re.search(r"支持|具备|兼容|符合.{0,12}标准|通过.{0,12}检测", text)
+    tech_action = re.search(r"支持|具备|兼容|符合.{0,12}标准|通过.{0,12}检测|扩展|热插拔|对接|纳管|同步|采用|实现", text)
+    strong_token = re.search(r"Console|MGMT|SNMPv?\d*|VXLAN|M-LAG|SFP\+?|QSFP\+?|7\s*[×x]\s*24|Tbps|Gbps|Mbps|Mpps", text, re.I)
     business_only = re.search(r"保证金|付款|营业执照|财务审计|营业范围|财务要求|信用|联合体", text)
-    if tech_object and (quantified or tech_action) and not business_only:
+    if (strong_token or quantified or (tech_object and tech_action)) and not business_only:
         return "technical"
     value = str(getattr(ai, "requirement_domain", "") or "").strip().lower()
     if value in {"technical", "commercial"}:

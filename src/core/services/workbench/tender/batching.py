@@ -10,7 +10,7 @@ from core.services.workbench.common import _level, _score, LEVELS
 from .chapter_map import _hidden_commercial, _page_number
 from .cleaning import _is_empty_format_table_row, _is_pure_blank_signature
 from .normalize import _verified_unit_product, _verified_vendor_scope
-from .schemas import MAX_BATCH_CHARS, MAX_BATCH_PDF_PAGES, MAX_BATCH_UNITS, MAX_UNIT_CHARS, MAX_UNIT_SLICES, MAX_VERIFY_CONTEXT_CHARS, _AIRequirement, _LEVEL_PRIORITY, _PAGE_FOOTER_RE, _marker_level, _pkg_attr, _quote_covered, _slice_key_for, _tender_error, _unit_coord_signature
+from .schemas import MAX_BATCH_CHARS, MAX_BATCH_PDF_PAGES, MAX_BATCH_UNITS, MAX_UNIT_CHARS, MAX_UNIT_SLICES, MAX_VERIFY_CONTEXT_CHARS, OWNER_ALLOWED, _AIRequirement, _LEVEL_PRIORITY, _PAGE_FOOTER_RE, _canonical_owner, _marker_level, _pkg_attr, _quote_covered, _slice_key_for, _tender_error, _unit_coord_signature
 
 @dataclass
 class BodySlice:
@@ -688,7 +688,7 @@ def _merge_and_reconstruct_requirements(
             if any_vendor:
                 owner = "vendor"
             else:
-                owner = next((m.owner for m in items_root_slice if m.owner in {"vendor", "bidder", "business"}), "bidder")
+                owner = next((o for m in items_root_slice if (o := _canonical_owner(m.owner)) in OWNER_ALLOWED), "bidder")
             product_group = next(
                 (pg for m in items_root_slice if (pg := _verified_unit_product(parent, m.product_group)) is not None),
                 _verified_unit_product(parent, None),

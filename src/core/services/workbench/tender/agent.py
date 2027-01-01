@@ -26,7 +26,7 @@ from .chapter_map import _build_chapter_map
 from .cleaning import _clean_units, _filter_toc_and_composition_clusters
 from .normalize import _normalize_ai_requirements, _rule_timeline, _timeline_payload
 from .physical_units import _physical_line_units
-from .schemas import MATERIAL_KIND_ENUM, _AIEnvelope, _AIRequirement, _AITimeline, _NUMBERING_RE, _TIMELINE_FIELDS, _is_strict_must_extract, _marker_level, _original_marker
+from .schemas import MATERIAL_KIND_ENUM, OWNER_ALLOWED, _AIEnvelope, _AIRequirement, _AITimeline, _NUMBERING_RE, _TIMELINE_FIELDS, _canonical_owner, _is_strict_must_extract, _marker_level, _original_marker
 from .service import TenderService
 from .view_and_patch import _TenderViewPatchMixin
 from .warnings_and_resume import _rollover_open_warnings
@@ -194,7 +194,7 @@ def _extract_packet(domain, run_id, scope, part_id, base_rev, ref, chunk, info):
     core["prior_unread" if is_sup else "unread_candidates"] = info["run_extra"]["prior_unread"] if is_sup else [t["id"] for t in targets if t["unread_expected"]]
     tpl = {"schema": "tw.result/1", "kind": domain.kind, "run": run_id, "part": part_id, "epoch": 1, "requirements": [{"local_id": f"{part_id}-1", "unit_ids": [srcs[0]["id"]] if srcs else [], "quote": "", "domain": "technical", "importance_level": "normal", "owner": "bidder", "material_kind": None, "product_group": None}], "skipped": [], "unread": [], "timeline": []}
     ins = ("契约：每个 targets.id 都须覆盖。requirements: [{local_id,unit_ids,quote,domain,importance_level,owner,material_kind,product_group}]，unit_ids 仅限本包 sources.id（可多个），quote 须为源块逐字原文或子串（留空则系统回填源切片原文）；"
-           "importance_level 取 star_disqualify/triangle_key/scoring/normal（含★或否决措辞必须 star_disqualify，含▲/# 为 triangle_key），domain 取 technical/commercial，owner 取 vendor/bidder/business。未进 requirements 的 unit_id 放 skipped({unit_id,reason})，不得与 requirements 重叠；"
+           "importance_level 取 star_disqualify/triangle_key/scoring/normal（含★或否决措辞必须 star_disqualify，含▲/# 为 triangle_key），domain 取 technical/commercial，owner 取 vendor/bidder/business/commercial_team/shared（business/商务 等别名自动规范为 commercial_team）。未进 requirements 的 unit_id 放 skipped({unit_id,reason})，不得与 requirements 重叠；"
            "must_extract=true 的★/否决/▲/必抽源块禁止放入 skipped 或 unread；unread_expected=true 的扫描单元放 unread(unit_id 数组)。timeline: [{field,value,source,quote}]（field 为 clarification_deadline/bid_deadline/submission_mode/presentation_required/bid_validity_days，quote 须原文句）。禁止填 req_id。漏片/错引/伪造引文/自造正式ID均拒收。")
     if is_sup:
         ins += "补读恢复：requirements 用本包文本切片提取遗漏条款；unread 数组填【补读后仍未读到】的原缺口 id（取自 prior_unread[].unit_id），已恢复的缺口不要放进 unread。"
@@ -238,15 +238,18 @@ def _extract_check(conn, scope, paths, m, meta, result, raw_bytes):
     reqs = result.get("requirements") if result.get("requirements") is not None else result.get("items")
     _need(not isinstance(reqs, list), "result.requirements 必须为数组")
     ai_in, used = [], set()
-    for r in reqs:
+    for item_index, r in enumerate(reqs, start=1):
         _need(not isinstance(r, dict), "requirements 每项须为对象")
-        _need(r.get("req_id"), "禁止宿主自造正式条款 ID（req_id），正式 ID 由系统生成", field="req_id")
+        item_ref = str(r.get("local_id") or r.get("title") or (r.get("quote") or "")[:40] or f"#{item_index}")
+        _need(r.get("req_id"), "禁止宿主自造正式条款 ID（req_id），正式 ID 由系统生成", field="req_id", details={"index": item_index, "item": item_ref, "field": "req_id"})
         uids = r.get("unit_ids")
-        _need(not isinstance(uids, list) or not uids or any(not isinstance(u, str) or u not in expected for u in uids), "requirements.unit_ids 为空或引用了本片未派发的 unit_id（错片/跨包拒收）", field="unit_ids", details={"unit_ids": uids})
+        _need(not isinstance(uids, list) or not uids or any(not isinstance(u, str) or u not in expected for u in uids), "requirements.unit_ids 为空或引用了本片未派发的 unit_id（错片/跨包拒收）", field="unit_ids", details={"index": item_index, "item": item_ref, "field": "unit_ids", "unit_ids": uids})
         _need(any(src_map[u].get("unread") for u in uids), "扫描未读单元无文字层，不能作为已读 requirement，请放 unread 或补可读副本")
-        lvl, dom_v, owner, mk, pg = str(r.get("importance_level") or "normal"), r.get("domain", r.get("requirement_domain")), r.get("owner") or "bidder", r.get("material_kind"), r.get("product_group")
-        for val, ok in ((lvl, set(LEVELS)), (owner, {"vendor", "bidder", "business"}), (mk, set(MATERIAL_KIND_ENUM) | {None}), (dom_v, {"technical", "commercial", None})):
-            _need(val not in ok, f"字段取值不合法: {val}")
+        lvl, dom_v, owner_raw, mk, pg = str(r.get("importance_level") or "normal"), r.get("domain", r.get("requirement_domain")), r.get("owner") or "bidder", r.get("material_kind"), r.get("product_group")
+        owner = _canonical_owner(owner_raw)
+        _need(owner is None, f"第 {item_index} 条 requirements 字段 owner 取值不合法：{owner_raw!r}（允许：{'/'.join(OWNER_ALLOWED)}，business/商务 自动映射 commercial_team）", field="owner", details={"index": item_index, "item": item_ref, "field": "owner", "value": owner_raw, "allowed": list(OWNER_ALLOWED)})
+        for field_name, val, ok in (("importance_level", lvl, set(LEVELS)), ("material_kind", mk, set(MATERIAL_KIND_ENUM) | {None}), ("domain", dom_v, {"technical", "commercial", None})):
+            _need(val not in ok, f"第 {item_index} 条 requirements 字段 {field_name} 取值不合法：{val!r}", field=field_name, details={"index": item_index, "item": item_ref, "field": field_name, "value": val})
         _need(pg is not None and (not isinstance(pg, str) or len(pg) > 120), "product_group 须为不超过 120 字符的字符串或 null")
         hay = compact("\n".join(dict.fromkeys(str(src_map[u]["parent_text"]) for u in uids)))
         quote = str(r.get("quote") or "").strip() or str(src_map[uids[0]]["text"]).strip()
@@ -346,13 +349,13 @@ def _extract_publish(paths, conn, scope, actor, m, recs, *, dry_run, engine, ope
     chs = (m.get("extra") or {}).get("chapters") or _ch_rows(ex["chapters"])
     sref = {"source_doc_id": ref["source_doc_id"], "version": int(ref["version"]), "sha256": ref["sha256"]}
     tl_payload = _merge_tl(parsed.units, [t for p in m["parts"] for t in ((recs[p["part"]].get("domain_result") or {}).get("timeline") or [])], sref, rule_wins=not is_sup)
+    now, svc = iso(), _svc(projects_root)
+    prepared, _ = svc._prepare_requirements_for_publish(ai_requirements=merged, parsed=parsed, analysis_units=parsed.units, source_doc_id=ref["source_doc_id"], is_pdf_doc=False, stage2_preview=None, pdf_words=[])
     if dry_run:
         mode = "supplement" if is_sup else ("merge" if merge_mode == "merge" else "extract")
-        out = {"would_publish": True, "requirement_count": len(merged), "chapter_count": len(chs), "mode": mode, "merge_mode": merge_mode}
+        out = {"would_publish": True, "requirement_count": len(prepared), "chapter_count": len(chs), "mode": mode, "merge_mode": merge_mode}
         if not is_sup and merge_mode == "merge":
-            preview_svc = _svc(projects_root)
-            preview_prepared, _ = preview_svc._prepare_requirements_for_publish(ai_requirements=merged, parsed=parsed, analysis_units=parsed.units, source_doc_id=ref["source_doc_id"], is_pdf_doc=False, stage2_preview=None, pdf_words=[])
-            preview_plan = preview_svc._merge_plan(conn, scope, ref["source_doc_id"], preview_prepared)
+            preview_plan = svc._merge_plan(conn, scope, ref["source_doc_id"], prepared)
             preview_total = len(preview_plan["added_req_ids"]) + len(preview_plan["updated_req_ids"]) + len(preview_plan["kept_req_ids"])
             out.update(_merge_result_payload({
                 "merge_mode": "merge",
@@ -362,9 +365,7 @@ def _extract_publish(paths, conn, scope, actor, m, recs, *, dry_run, engine, ope
                 "removed_req_ids": preview_plan["removed_req_ids"],
             }, preview_total))
         return out
-    now, svc = iso(), _svc(projects_root)
     base_before = int(repo.state(conn, scope)["baseline_revision"])
-    prepared, _ = svc._prepare_requirements_for_publish(ai_requirements=merged, parsed=parsed, analysis_units=parsed.units, source_doc_id=ref["source_doc_id"], is_pdf_doc=False, stage2_preview=None, pdf_words=[])
     _backfill_coords(prepared, merged)
     _write_units(conn, scope, ref["source_doc_id"], parsed.units)
     ext = {"generation_mode": "agent", "work_run": m["run"], **({"supplement_for": m["extra"]["supplement_for"]} if is_sup else {})}

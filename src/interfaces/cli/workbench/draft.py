@@ -145,14 +145,14 @@ def draft_chapter(
 
 @draft_app.command("p2p")
 def draft_p2p(
-    source_docx: Path = typer.Option(..., "--source-docx"),
-    responses: Path = typer.Option(..., "--responses"),
-    out: Path = typer.Option(..., "--out"),
-    bidder_role: str | None = typer.Option(None, "--bidder-role"),
-    table_mode: str | None = typer.Option(None, "--table-mode"),
-    force_row_by_row: bool = typer.Option(False, "--force-row-by-row"),
-    project: str | None = typer.Option(None, "--project", "-p"),
-    lot: str | None = typer.Option(None, "--lot", "-l"),
+    source_docx: Path = typer.Option(..., "--source-docx", help="原章/原表 Word 路径（必填，严格只读不覆盖）"),
+    responses: Path = typer.Option(..., "--responses", help="点对点应答 JSON 路径（必填，含 paragraphs/tables）"),
+    out: Path = typer.Option(..., "--out", help="输出 .docx 路径（必填，不得与 source-docx 相同）"),
+    bidder_role: str | None = typer.Option(None, "--bidder-role", help="应答主体 bidder 或 tenderer；存在角色歧义时必填"),
+    table_mode: str | None = typer.Option(None, "--table-mode", help="表格应答模式 row_by_row 或 table_end（默认 row_by_row）"),
+    force_row_by_row: bool = typer.Option(False, "--force-row-by-row", help="招标强制逐行应答时置 True（与 table_end 互斥）"),
+    project: str = typer.Option(..., "--project", "-p", help="项目编号（必填，如 PRJ-X；须已建项目并完成拆标范围确认）"),
+    lot: str = typer.Option("LOT-01", "--lot", "-l", help="标包编号（默认 LOT-01；多标包请显式传 -l，如 LOT-01）"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     del json_output

@@ -177,6 +177,8 @@ def _is_noise_table_row(text: str, cells: Sequence[str] | None, section_path: st
         has_verb = bool(re.search(r"须|应|不得|支持|具备|提供|满足|实现|采用|负责|检测|通过", raw))
         if ratio >= 0.75 and not has_value and not has_verb:
             return True
+    if re.search(r"否决|投标无效|无效投标|废标|作废|取消投标资格|不得负偏离|实质性要求|超过最高限价|高于最高限价|超最高限价|超过预算|高于预算", raw):
+        return False
     price_context = any(token in str(section_path or "") for token in ("预算", "限价", "报价", "分项报价", "价格"))
     return bool((price_context or re.search(r"最高限价|预算金额|分项报价|合价|单价", raw))
                 and re.search(r"序号|品名|名称|数量|单位|单价|合价|最高限价|预算金额|万元|元", raw)

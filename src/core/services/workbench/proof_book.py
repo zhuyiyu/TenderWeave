@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 import uuid
 import zipfile
 from collections.abc import Mapping, Sequence
@@ -59,7 +60,9 @@ def _norm_model(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("（", "(").replace("）", ")")).strip().casefold()
 
 def _norm_search(text: str) -> str:
-    return re.sub(r"\s+", "", text.replace("\xad", "")).casefold()
+    value = unicodedata.normalize("NFKC", str(text or "")).replace("\xad", "")
+    value = value.replace("×", "x").replace("✕", "x").replace("✖", "x")
+    return re.sub(r"\s+", "", value).casefold()
 
 def _req(cond: object, msg: str, field: str | None = None) -> None:
     if not cond:
@@ -371,26 +374,106 @@ def _extract_page_words(pdf_path: Path) -> dict[int, list[WordBox]]:
         by_page.setdefault(wb.page, []).append(wb)
     return by_page
 
-def _find_kw_occurrences(words: Sequence[WordBox], norm_kw: str) -> list[tuple[Rect4, list[Rect4]]]:
-    """Return each phrase occurrence as (merged_rect, per_token_word_rects)."""
-    if not words or not norm_kw:
+_PENDING_RESPONSE_RE = re.compile(r"待补|待补充|待核实|待核|缺证|缺失|缺少|未提供|未列示|未注明|未标注|未说明|暂无|不含|不包含|不涉及|无法提供|无法证明|需补充|需补齐")
+_NEGATION_RE = re.compile(r"未列示|未提供|未注明|未标注|未说明|未包含|未列出|未给出|未找到|未载明|未明示|不含|不包含|不涉及|暂无|没有|无相关|无此|缺失|缺少|不支持|不具备|不具有|不满足|不适用|无法提供|无法证明|待补|待补充|缺证|无(?:质保|参数|数据|记录|证明|材料|证据|相关|此项|该)")
+_TITLE_SEG_RE = re.compile(r"彩页|封面|文档版本|适用项目|招标文件|投标文件|项目编号|注[:：]|说明[:：]|备注[:：]")
+_LIST_MARK_RE = re.compile(r"^\s*(?:[①-⑳❶-❿]|[（(]\s*\d+\s*[）)]|\d+\s*[.、)）]|[一二三四五六七八九十]+\s*[、.])")
+_MODEL_CODE_STRIP_RE = re.compile(r"[A-Za-z]{1,12}\d{2,}[A-Za-z0-9._\-/()]*")
+_VALUE_HINT_RE = re.compile(r"\d|[≥≤<>]=?|[×+]|支持|具备|兼容|提供|采用|实现|满足|包含|冗余|热插拔|Gbps|Mbps|Tbps|Mpps|GE|SFP|QSFP|SNMP|VXLAN|M-LAG|Console|MGMT", re.I)
+_HEADER_WORD_RE = re.compile(r"指标项|指标名称|指标|参数|项目|规格|技术要求|配置项|序号")
+
+
+def _make_segment(words: Sequence[WordBox]) -> dict[str, Any]:
+    ordered = sorted(words, key=lambda x: x.x1)
+    pieces = [_norm_search(w.text) for w in ordered]
+    return {
+        "words": ordered,
+        "norm": "".join(pieces),
+        "text": " ".join(w.text for w in ordered),
+        "rect": (min(w.x1 for w in ordered), min(w.y1 for w in ordered), max(w.x2 for w in ordered), max(w.y2 for w in ordered)),
+        "y": sum((w.y1 + w.y2) / 2.0 for w in ordered) / len(ordered),
+    }
+
+
+def _visual_segments(words: Sequence[WordBox]) -> list[dict[str, Any]]:
+    if not words:
         return []
+    segments: list[dict[str, Any]] = []
+    for line in _word_lines(words):
+        current: list[WordBox] = []
+        for word in line:
+            if current and (word.x1 - current[-1].x2) > 30.0:
+                segments.append(_make_segment(current))
+                current = []
+            current.append(word)
+        if current:
+            segments.append(_make_segment(current))
+    return segments
+
+
+def _segment_occurrences(seg: dict[str, Any], norm_kw: str) -> list[dict[str, Any]]:
+    if not norm_kw or not seg["norm"]:
+        return []
+    words = seg["words"]
     pieces = [_norm_search(w.text) for w in words]
-    joined, offsets = "".join(pieces), [0]
-    for p in pieces:
-        offsets.append(offsets[-1] + len(p))
-    occurrences: list[tuple[Rect4, list[Rect4]]] = []
-    pos = joined.find(norm_kw)
+    offsets = [0]
+    for piece in pieces:
+        offsets.append(offsets[-1] + len(piece))
+    found: list[dict[str, Any]] = []
+    pos = seg["norm"].find(norm_kw)
     while pos >= 0:
         end = pos + len(norm_kw)
         hit_idxs = [i for i in range(len(words)) if offsets[i] < offsets[i + 1] and offsets[i] < end and offsets[i + 1] > pos]
-        hit = [(words[i].x1, words[i].y1, words[i].x2, words[i].y2) for i in hit_idxs]
-        if hit:
+        if hit_idxs:
+            hit = [(words[i].x1, words[i].y1, words[i].x2, words[i].y2) for i in hit_idxs]
             merged = (min(r[0] for r in hit), min(r[1] for r in hit), max(r[2] for r in hit), max(r[3] for r in hit))
-            # Every constituent word/token keeps its own rect so ink is verified per-token on the rendered page.
-            occurrences.append((merged, hit))
-        pos = joined.find(norm_kw, pos + 1)
+            found.append({"rect": merged, "tokens": hit, "start": pos, "end": end})
+        pos = seg["norm"].find(norm_kw, pos + 1)
+    return found
+
+
+def _find_kw_occurrences(words: Sequence[WordBox], norm_kw: str) -> list[tuple[Rect4, list[Rect4]]]:
+    """Return each phrase occurrence as (merged_rect, per_token_word_rects), matched within a visual line segment."""
+    if not words or not norm_kw:
+        return []
+    occurrences: list[tuple[Rect4, list[Rect4]]] = []
+    for seg in _visual_segments(words):
+        for occ in _segment_occurrences(seg, norm_kw):
+            occurrences.append((occ["rect"], occ["tokens"]))
     return occurrences
+
+
+def _is_checklist_or_label_only(text: str) -> bool:
+    stripped = str(text or "").strip()
+    if not stripped:
+        return True
+    if _TITLE_SEG_RE.search(stripped):
+        return True
+    if "型号" in stripped:
+        without_models = _MODEL_CODE_STRIP_RE.sub("", stripped)
+        if not _VALUE_HINT_RE.search(without_models):
+            return True
+    if _LIST_MARK_RE.match(stripped):
+        without_models = _MODEL_CODE_STRIP_RE.sub("", stripped)
+        if not re.search(r"\d", without_models) or "型号" in stripped:
+            return True
+    return False
+
+
+def _hit_negated(seg: dict[str, Any], start: int, end: int) -> bool:
+    context = seg["norm"][max(0, start - 14):min(len(seg["norm"]), end + 14)]
+    return bool(_NEGATION_RE.search(context))
+
+
+def _response_pending(text: str) -> bool:
+    return bool(_PENDING_RESPONSE_RE.search(str(text or "")))
+
+
+def _is_model_context_segment(seg: dict[str, Any]) -> bool:
+    text = str(seg.get("text") or "")
+    if not text or _TITLE_SEG_RE.search(text):
+        return False
+    return not _is_checklist_or_label_only(text)
 
 
 def _find_kw_rects(words: Sequence[WordBox], norm_kw: str) -> list[Rect4]:
@@ -771,32 +854,149 @@ def _single_rect_model_verdict(rect: Rect4, t_mentions: Sequence[Rect4], o_menti
 
 
 def _hit_local_model_verdict(words: Sequence[WordBox], kw_occ: Sequence[tuple[str, Sequence[tuple[Rect4, Sequence[Rect4]]]]], target_model: str, other_scopes: Sequence[str], verdict: Mapping[str, Any]) -> tuple[str, list[str], list[Rect4], list[Rect4]]:
-    """Attribute each keyword hit token-by-token to target model block; never stitch words across model blocks."""
-    t_mentions, o_mentions, o_labels = _model_mentions(words, target_model, other_scopes)
+    """Verify target model column/block, indicator and value in one local visual context; reject headings, checklists and negation."""
+    kws = [str(kw) for kw, _ in kw_occ]
+    if not words or not kws:
+        return "unconfirmed", [], [], []
+    segments = _visual_segments(words)
+    mentions: list[dict[str, Any]] = []
+    table_mode = False
+    for seg_idx, seg in enumerate(segments):
+        if not _is_model_context_segment(seg):
+            continue
+        t_rects, o_rects, o_labels = _model_mentions(seg["words"], target_model, other_scopes)
+        if not t_rects and not o_rects:
+            continue
+        spread = max(r[0] for r in [*t_rects, *o_rects]) - min(r[0] for r in [*t_rects, *o_rects])
+        if (len(t_rects) + len(o_rects) >= 2 and spread > 50.0) or _HEADER_WORD_RE.search(seg["text"]):
+            table_mode = True
+        for rect in t_rects:
+            mentions.append({"rect": rect, "is_target": True, "label": target_model, "seg": seg_idx, "y": seg["y"], "id": f"m{len(mentions)}"})
+        for rect in o_rects:
+            label = str(o_labels[0]) if o_labels else "非目标型号"
+            mentions.append({"rect": rect, "is_target": False, "label": label, "seg": seg_idx, "y": seg["y"], "id": f"m{len(mentions)}"})
+    if not mentions:
+        return "unconfirmed", [], [], []
+    min_anchor_x = min(m["rect"][0] for m in mentions)
+    all_occ: dict[str, list[dict[str, Any]]] = {}
+    for kw in kws:
+        nk = _norm_search(kw)
+        found: list[dict[str, Any]] = []
+        for seg in segments:
+            if _is_checklist_or_label_only(seg["text"]):
+                continue
+            seg_t, seg_o, seg_ol = _model_mentions(seg["words"], target_model, other_scopes)
+            for occ in _segment_occurrences(seg, nk):
+                if _hit_negated(seg, occ["start"], occ["end"]):
+                    continue
+                attribution = ""
+                gov_id = ""
+                other_labels: list[str] = []
+                if seg_t or seg_o:
+                    candidates = [("target", r) for r in seg_t] + [("other", r) for r in seg_o]
+                    def _same_seg_dist(item: tuple[str, Rect4], occ_rect: Rect4 = occ["rect"]) -> float:
+                        rr = item[1]
+                        return max(0.0, occ_rect[0] - rr[2], rr[0] - occ_rect[2]) + abs(((rr[1] + rr[3]) / 2.0) - (occ_rect[1] + occ_rect[3]) / 2.0)
+                    attribution, _chosen_rect = min(candidates, key=_same_seg_dist)
+                    if attribution == "other":
+                        other_labels = seg_ol or list(verdict.get("other_models", []))
+                elif occ["rect"][2] < min_anchor_x - 5.0:
+                    attribution = "row_label"
+                else:
+                    best: tuple[float, dict[str, Any]] | None = None
+                    for mention in mentions:
+                        rr = mention["rect"]
+                        if rr[1] > occ["rect"][3] + 2.0:
+                            continue
+                        dy = max(0.0, occ["rect"][1] - rr[3])
+                        dx = max(0.0, occ["rect"][0] - rr[2], rr[0] - occ["rect"][2])
+                        if dy > 220.0 or dx > 420.0:
+                            continue
+                        score = dy + 0.5 * dx
+                        if best is None or score < best[0]:
+                            best = (score, mention)
+                    if best is None:
+                        continue
+                    attribution = "target" if best[1]["is_target"] else "other"
+                    gov_id = str(best[1]["id"])
+                    if attribution == "other":
+                        other_labels = [str(best[1]["label"])]
+                found.append({"rect": occ["rect"], "tokens": occ["tokens"], "seg_y": seg["y"], "attribution": attribution, "gov": gov_id, "kw": kw, "value": bool(_VALUE_HINT_RE.search(kw)), "other_labels": other_labels})
+        all_occ[kw] = found
+    target_or_label = {kw: [o for o in all_occ[kw] if o["attribution"] in {"target", "row_label"}] for kw in kws}
+    other_only = [kw for kw in kws if not target_or_label[kw] and any(o["attribution"] == "other" for o in all_occ[kw])]
+    if other_only:
+        labels: list[str] = []
+        for kw in other_only:
+            for o in all_occ[kw]:
+                if o["attribution"] == "other":
+                    labels.extend(o["other_labels"])
+        return "mismatch", list(dict.fromkeys(labels)) or list(verdict.get("other_models", [])), [], []
+    if any(not target_or_label[kw] for kw in kws):
+        return "missing", [], [], []
+    chosen: list[dict[str, Any]] = []
+    if table_mode:
+        target_occs = [o for kw in kws for o in all_occ[kw] if o["attribution"] == "target"]
+        if not target_occs:
+            return "missing", [], [], []
+        rows: list[float] = []
+        for y in sorted(o["seg_y"] for o in target_occs):
+            if not rows or abs(y - rows[-1]) > 4.0:
+                rows.append(y)
+        for ry in rows:
+            row_chosen: list[dict[str, Any]] = []
+            row_ok = True
+            has_value = False
+            for kw in kws:
+                hits = [o for o in all_occ[kw] if abs(o["seg_y"] - ry) <= 4.0 and o["attribution"] in {"target", "row_label"}]
+                t_hits = [o for o in hits if o["attribution"] == "target"]
+                if not hits:
+                    row_ok = False
+                    break
+                if t_hits:
+                    if any(o["value"] for o in t_hits):
+                        has_value = True
+                    row_chosen.extend(t_hits)
+                elif not any(o["value"] for o in target_occs if abs(o["seg_y"] - ry) <= 4.0):
+                    row_ok = False
+                    break
+            if row_ok and has_value and row_chosen:
+                chosen = row_chosen
+                break
+    else:
+        target_by_gov: dict[str, list[dict[str, Any]]] = {}
+        for kw in kws:
+            for o in all_occ[kw]:
+                if o["attribution"] == "target" and o["gov"]:
+                    target_by_gov.setdefault(o["gov"], []).append(o)
+        for gov, occs in target_by_gov.items():
+            gov_chosen: list[dict[str, Any]] = []
+            gov_ok = True
+            has_value = False
+            for kw in kws:
+                t_hits = [o for o in all_occ[kw] if o["attribution"] == "target" and o["gov"] == gov]
+                if t_hits:
+                    if any(o["value"] for o in t_hits):
+                        has_value = True
+                    gov_chosen.extend(t_hits)
+                elif not any(o["attribution"] == "row_label" and any(abs(o["seg_y"] - t["seg_y"]) <= 4.0 for t in occs) for o in all_occ[kw]):
+                    gov_ok = False
+                    break
+            if gov_ok and has_value and gov_chosen:
+                chosen = gov_chosen
+                break
+    if not chosen:
+        return "missing", [], [], []
     chosen_rects: list[Rect4] = []
     chosen_ink: list[Rect4] = []
-    unconfirmed = False
-    for _kw, occurrences in kw_occ:
-        ok_occ: list[tuple[Rect4, Sequence[Rect4]]] = []
-        saw_mismatch = False
-        mismatch_labels: list[str] = []
-        for merged, tokens in occurrences:
-            dec, labels = _single_rect_model_verdict(merged, t_mentions, o_mentions, o_labels, verdict)
-            if dec == "ok":
-                ok_occ.append((merged, tokens))
-            elif dec == "mismatch":
-                saw_mismatch = True
-                mismatch_labels.extend(labels)
-        if ok_occ:
-            for merged, tokens in ok_occ:
-                chosen_rects.append(merged)
-                chosen_ink.extend(tokens)
-        elif saw_mismatch:
-            return "mismatch", list(dict.fromkeys(mismatch_labels)) or o_labels or list(verdict.get("other_models", [])), [], []
-        else:
-            unconfirmed = True
-    if unconfirmed or not chosen_rects:
-        return "unconfirmed", [], [], []
+    seen_rects: set[tuple[float, float, float, float]] = set()
+    for o in chosen:
+        key = (round(o["rect"][0], 2), round(o["rect"][1], 2), round(o["rect"][2], 2), round(o["rect"][3], 2))
+        if key in seen_rects:
+            continue
+        seen_rects.add(key)
+        chosen_rects.append(o["rect"])
+        chosen_ink.extend(o["tokens"])
     return "ok", [], chosen_rects, chosen_ink
 
 def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, dpi: int = DEFAULT_DPI) -> dict[str, Any]:
@@ -845,6 +1045,8 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
         iid, req = str(it["id"]), str(it["requirement"])
         kw_hits, series_hits, mismatch_hits, page_mm_hits, page_other_labels, unconfirmed_pages = [], [], [], [], [], []
         local_mm = False
+        local_missing = False
+        response_pending = _response_pending(str(it["response"]))
         for s in sources:
             hlist = hits_by_src[int(s["index"])][iid]
             if not hlist:
@@ -859,6 +1061,9 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
                     page_mm_hits.append(h)
                     page_other_labels.extend(verdict["other_models"])
                 elif s["value_scope"] == "actual":
+                    if response_pending:
+                        local_missing = True
+                        continue
                     local_dec, local_labels, local_rects, local_ink = _hit_local_model_verdict(words_by_src[s_idx].get(pno, []), h["kw_occ"], target_model, s["other_scopes"], verdict)
                     if local_dec == "ok":
                         kw_hits.append((s, pno, local_rects, local_ink))
@@ -866,6 +1071,8 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
                         local_mm = True
                         page_mm_hits.append(h)
                         page_other_labels.extend(local_labels or ["非目标型号"])
+                    elif local_dec == "missing":
+                        local_missing = True
                     else:
                         unconfirmed_pages.append(pno)
                 else:
@@ -924,10 +1131,20 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
                 docx.add_paragraph(f"说明（model_mismatch）：来源标注适用型号与拟投型号 {target_model} 不一致，近似型号不能证明同一配置，禁止当作直接证明。" if status == "model_mismatch" else f"说明：未在适用型号 {target_model} 的任一单一来源中完整命中全部关键词 {it['keywords']}；严禁跨源拼凑或伪造截图，请补充原厂证明材料。")
             mm_reason = (f"局部关键词邻近其他型号（{', '.join(list(dict.fromkeys(page_other_labels))[:5])}），同型号归属不足" if local_mm
                          else f"来源页面型号不匹配（页面出现 {', '.join(list(dict.fromkeys(page_other_labels))[:5])}，未出现 {target_model}）")
-            entry["reason"] = ("文本层命中但原渲染图框内必要命中区域无可见文字墨迹（bbox_has_ink=false），降级待补充" if uninked_downgrade else
-                               (mm_reason if page_level_mm else
-                                ("命中页缺拟投型号完整正向文本或局部归属证据（仅来源 model_scope 声明），已降级待补充" if model_ev_missing else
-                                 ("来源型号不匹配或证据仅见于不匹配型号来源" if status == "model_mismatch" else "未在单一来源同页完整命中全部关键词"))))
+            if uninked_downgrade:
+                entry["reason"] = "文本层命中但原渲染图框内必要命中区域无可见文字墨迹（bbox_has_ink=false），降级待补充"
+            elif page_level_mm:
+                entry["reason"] = mm_reason
+            elif model_ev_missing:
+                entry["reason"] = "命中页缺拟投型号完整正向文本或局部归属证据（仅来源 model_scope 声明），已降级待补充"
+            elif response_pending:
+                entry["reason"] = "响应已标明待补/缺证，不得判为已举证"
+            elif local_missing:
+                entry["reason"] = "命中内容仅为标题/清单/否定句，或缺少目标型号列同局部参数值，未构成已举证"
+            elif status == "model_mismatch":
+                entry["reason"] = "来源型号不匹配或证据仅见于不匹配型号来源"
+            else:
+                entry["reason"] = "未在单一来源同页完整命中全部关键词"
         else:
             entry["reason"] = "来源 value_scope=series_max，仅为系列支持上限而非本次实配承诺" if status == "series_max_only" else "匹配型号且 value_scope=actual 单一来源同页完整命中全部关键词"
             if status == "series_max_only":

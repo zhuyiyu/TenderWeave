@@ -23,10 +23,12 @@ from .cleaning import _detect_separated_tech_spec, _is_noise_table_row
 from .normalize import _detect_bid_conflict, _page_for_quote, _timeline_payload
 from .schemas import (
     MATERIAL_KIND_ENUM,
+    OWNER_ALLOWED,
     _AIEnvelope,
     _AIRequirement,
     _CLAUSE_CODE_RE,
     _TenderBase,
+    _canonical_owner,
     _deterministic_requirement_level,
     _infer_material_kind_fallback,
     _marker_level,
@@ -67,7 +69,14 @@ class _TenderPublishMixin(_TenderBase):
                 else _level(source_quote_text, _score(source_quote_text))
             )
             ai_score = ai.score_weight if ai.score_weight is not None else _score(source_quote_text)
-            ai_owner = ai.owner if ai.owner in {"vendor", "bidder", "business"} else "bidder"
+            owner_raw = ai.owner if ai.owner is not None else "bidder"
+            ai_owner = _canonical_owner(owner_raw)
+            if ai_owner is None:
+                raise InvalidInputError(
+                    f"第 {count} 条条款字段 owner 取值不合法：{owner_raw!r}（允许：{'/'.join(OWNER_ALLOWED)}，business/商务 自动映射 commercial_team）",
+                    field="owner",
+                    details={"index": count, "item": text_title or source_quote_text[:40], "field": "owner", "value": owner_raw, "allowed": list(OWNER_ALLOWED)},
+                )
             ai_hidden = bool(_hidden_commercial(source_quote_text))
             if ai_hidden:
                 ai_owner = "vendor"

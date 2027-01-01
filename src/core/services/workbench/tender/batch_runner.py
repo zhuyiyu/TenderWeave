@@ -9,7 +9,7 @@ from core.grounding.anchor_verifier import compact
 from core.models import ActorContext, Scope
 from core.services.workbench.repository import json_dump
 from .batching import _extract_word_covered, _locate_span_in_text, _render_body_batch, _star_slice_covered
-from .chapter_map import _page_number
+from .chapter_map import _domain_for_requirement, _page_number
 from .cleaning import _looks_like_noise
 from .normalize import _ai_envelope, _merge_ai_timelines, _verified_unit_product, _verified_vendor_scope
 from .schemas import BODY_ATTEMPT_SECONDS, HALF_ATTEMPT_SECONDS, MAX_BATCH_CHARS, MAX_TIMEOUT_SPLIT_DEPTH, SINGLE_UNIT_RETRY_SECONDS, _AIEnvelope, _AIRequirement, _BodyEnvelope, _LOGGER, _SupplementalBodyEnvelope, _TENDER_SUPPLEMENTAL_INSTRUCTION, _TenderBase, _normalize_quote, _slice_key_for, _strip_page_noise, _tender_error, _tender_instruction, _unit_coord_signature
@@ -108,7 +108,7 @@ class _TenderBatchRunnerMixin(_TenderBase):
                                                  or requirement.section_path),
                                 "source_chapter_id": getattr(sent_unit, "chapter_id", None),
                                 "source_chapter_path": getattr(sent_unit, "chapter_path", None),
-                                "requirement_domain": getattr(sent_unit, "requirement_domain", None),
+                                "requirement_domain": _domain_for_requirement(requirement, sent_unit),
                                 "source_unit_text": raw_quote,
                                 "source_unit_id": unit_id,
                                 "source_unit_ordinal": getattr(sent_unit, "ordinal", None),
@@ -173,7 +173,7 @@ class _TenderBatchRunnerMixin(_TenderBase):
                                              or getattr(sent_unit, "section_path", None)),
                             "source_chapter_id": getattr(sent_unit, "chapter_id", None),
                             "source_chapter_path": getattr(sent_unit, "chapter_path", None),
-                            "requirement_domain": getattr(sent_unit, "requirement_domain", None),
+                            "requirement_domain": _domain_for_requirement(requirement, sent_unit),
                             "source_unit_text": raw_quote,
                             "product_group": product_group,
                             "vendor_scope": _verified_vendor_scope(

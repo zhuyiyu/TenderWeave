@@ -18,6 +18,23 @@ from pydantic.json_schema import SkipJsonSchema
 
 """Tender baseline ingestion and addendum application (R-03/R-04)."""
 
+OWNER_ALLOWED = ("vendor", "bidder", "shared", "commercial_team")
+_OWNER_ALIASES = {
+    "vendor": "vendor", "supplier": "vendor", "manufacturer": "vendor", "原厂": "vendor", "厂商": "vendor", "供应商": "vendor",
+    "bidder": "bidder", "tenderer": "bidder", "投标人": "bidder", "投标方": "bidder", "投标单位": "bidder",
+    "business": "commercial_team", "commercial": "commercial_team", "commercialteam": "commercial_team",
+    "商务": "commercial_team", "商务部": "commercial_team", "商务部门": "commercial_team",
+    "商务组": "commercial_team", "商务团队": "commercial_team", "商务侧": "commercial_team",
+    "shared": "shared", "joint": "shared", "common": "shared", "共同": "shared", "共享": "shared", "联合": "shared",
+}
+
+
+def _canonical_owner(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    key = re.sub(r"[\s_\-]+", "", value.strip().casefold())
+    return _OWNER_ALIASES.get(key)
+
 class _AITimeline(BaseModel):
     clarification_deadline: str | None = None
     bid_deadline: str | None = None
@@ -435,7 +452,7 @@ _TEMPLATE_HINTS = ("投标文件格式", "响应文件格式", "报价文件格�
 _CHAPTER_HEAD_RE = re.compile(
     r"^\s*(?:(第[一二三四五六七八九十百\d]+(?:章|部分|篇|节)|[一二三四五六七八九十]+、)\s*(.{0,100})"
     r"|(招标公告|采购公告|竞争性磋商公告|竞争性谈判公告|投标人须知(?:前附表)?|供应商须知(?:前附表)?|"
-    r"采购需求|技术规范书|技术需求|技术要求|技术规格及要求|评标办法|评审标准|评审办法|"
+    r"采购需求|技术规范书|技术需求|技术要求|技术规格及要求|技术附件|评标办法|评审标准|评审办法|"
     r"合同主要条款|合同范本|政府采购合同|投标文件格式|响应文件格式|报价文件格式)"
     r"(?:\s*[:：\-—]?\s*(.{0,60}))?)$"
 )
