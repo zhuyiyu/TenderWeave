@@ -4,7 +4,56 @@ from typing import Any, cast
 from core.errors import InvalidInputError, InvalidStateError, NotFoundError, ScopeDeniedError
 from core.models import ActorContext, Scope
 from core.services.workbench.repository import StaleRevisionError, iso, json_load, new_id
-from .risk import _DeviationBase, _FLAG_VERDICT, _RANK
+from .calibration import assess_text_claims, extract_model_codes, extract_model_pairs
+from .risk import _DeviationBase, _FLAG_VERDICT, _RANK, _sanitize_pipe_artifacts, _strip_response_style
+
+
+def _active_bound_evidence(conn, scope: Scope, ids: list[str]) -> list[tuple[str, dict[str, Any], str]]:
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT evidence_id, source_quote, locator_json FROM evidences WHERE project_id=? AND lot_id=? "
+        f"AND evidence_id IN ({placeholders})",
+        (scope.project_id, scope.lot_id, *ids),
+    ).fetchall()
+    by_id: dict[str, tuple[str, dict[str, Any], str]] = {}
+    for row in rows:
+        loc = json_load(row["locator_json"], {}) or {}
+        if loc.get("active", True):
+            by_id[str(row["evidence_id"])] = (str(row["evidence_id"]), loc, str(row["source_quote"] or ""))
+    return [by_id[str(eid)] for eid in ids if str(eid) in by_id]
+
+
+def _patch_evidence_conflict(
+    response_text: str, evidence_texts: list[str], evidence_models: list[str]
+) -> dict[str, Any]:
+    ev_codes: set[str] = set()
+    for model in evidence_models:
+        if str(model or "").strip():
+            ev_codes |= extract_model_codes(str(model))
+    if ev_codes:
+        extra = extract_model_codes(response_text) - ev_codes
+        if extra:
+            disp = next((d for d, c in extract_model_pairs(response_text) if c in extra), next(iter(extra)))
+            return {
+                "conflict": True,
+                "code": "model_mismatch",
+                "reason": f"应答型号 {disp} 与现有原厂证据型号不一致，不能把其他型号的证明用在当前型号上",
+                "user_message": (
+                    f"你填写的应答中型号（{disp}）与现有原厂证据中的型号不一致，不能把其他型号的证明用在当前型号上，本次保持待核；"
+                    "请核对并改为与证据一致的型号，或补充对应型号的原厂证明材料后再解除待核。"
+                ),
+            }
+    assessment = assess_text_claims(response_text, evidence_texts)
+    if not assessment["ok"]:
+        return {
+            "conflict": True,
+            "code": str(assessment["code"]),
+            "reason": str(assessment["reason"]),
+            "user_message": str(assessment["user_message"]),
+        }
+    return {"conflict": False, "code": "none", "reason": "", "user_message": ""}
 
 class _DeviationMutationMixin(_DeviationBase):
     def unmerge(self, scope: Scope, actor: ActorContext, body: Any) -> dict[str, Any]:
@@ -138,6 +187,44 @@ class _DeviationMutationMixin(_DeviationBase):
             evidence = (
                 request.get("evidence_ids") if request.get("evidence_ids") is not None else current["evidence_ids"]
             )
+            response_changed = response.strip() != str(current["response_text"] or "").strip()
+            conflict_report: dict[str, Any] = {"conflict": False, "code": "none", "reason": "", "user_message": ""}
+            if response_changed:
+                active_ev = _active_bound_evidence(
+                    conn, scope, [str(item) for item in (evidence or []) if str(item).strip()]
+                )
+                if not active_ev:
+                    has_refs = bool(evidence)
+                    conflict_report = {
+                        "conflict": True,
+                        "code": "missing_evidence",
+                        "reason": "当前行绑定证据已撤销或失效" if has_refs else "当前行尚未绑定有效原厂证据",
+                        "user_message": (
+                            "当前行绑定的原厂证据已撤销或失效，无法支持你修改后的应答，本次保持待核；"
+                            "请补充有效原厂证明后再解除待核。"
+                            if has_refs
+                            else "当前行还没有绑定有效的原厂证据，无法支持你修改后的应答，本次保持待核；"
+                            "请先绑定对应原厂证明后再解除待核。"
+                        ),
+                    }
+                else:
+                    ev_texts = [
+                        str(item[1].get(k) or "")
+                        for item in active_ev
+                        for k in ("actual", "value")
+                        if item[1].get(k) is not None
+                    ] + [item[2] for item in active_ev]
+                    ev_models = [
+                        str(item[1].get("model") or "") for item in active_ev if str(item[1].get("model") or "").strip()
+                    ]
+                    conflict_report = _patch_evidence_conflict(response, ev_texts, ev_models)
+            conflict_message = ""
+            if conflict_report.get("conflict"):
+                conflict_message = (
+                    f"{conflict_report.get('user_message') or '新应答与原厂证据不一致，不能标为已举证。'}"
+                    "已保留你的修改并锁定为红字待核，不会转为无偏离黑字；请按上述提示核对或补充原厂证明后再解除待核。"
+                )
+                readiness = "red_pending"
             if readiness == "black_ready" and not self._black_allowed(rtext, response, evidence):
                 raise InvalidInputError("该行缺少可复核证据，不能直接标为黑字已坐实", field="readiness_color")
             flag_value = request.get("deviation_flag", current["deviation_flag"])
@@ -153,6 +240,9 @@ class _DeviationMutationMixin(_DeviationBase):
                 if flag in {None, "pending_evidence"}:
                     flag = "none"
                 verdict = _FLAG_VERDICT.get(flag or "none", "no_deviation")
+            if conflict_message:
+                flag = "pending_evidence"
+                verdict = "needs_review"
             old_body = self._body_of(
                 conn.execute(
                     "SELECT * FROM deviation_rows_v11 WHERE project_id=? AND lot_id=? AND row_id=? "
@@ -171,11 +261,23 @@ class _DeviationMutationMixin(_DeviationBase):
                 "deviation_flag": flag,
                 "deviation_note": request.get("deviation_note", current["deviation_note"]),
                 "readiness_color": readiness,
-                "red_reason": request.get("red_reason", current["red_reason"]) if readiness == "red_pending" else None,
+                "red_reason": (
+                    conflict_message
+                    if conflict_message
+                    else (request.get("red_reason", current["red_reason"]) if readiness == "red_pending" else None)
+                ),
                 "verdict": verdict,
                 "domain": request.get("domain", current.get("domain")),
                 "bid_section_ref": request.get("bid_section_ref", current.get("bid_section_ref")),
             }
+            if conflict_message:
+                body_json["user_message"] = conflict_message
+                normalized_response = _strip_response_style(_sanitize_pipe_artifacts(str(response)))
+                body_json["rich_spans"] = (
+                    [{"text": normalized_response, "color": "red", "source": "human_edit_unverified",
+                      "asset_id": None, "vendor_id": None}]
+                    if normalized_response else []
+                )
             previous_locked = bool(current.get("human_locked"))
             if actor.actor_type == "human":
                 if requested_lock is False:
@@ -186,6 +288,8 @@ class _DeviationMutationMixin(_DeviationBase):
                     new_locked = previous_locked
             else:
                 new_locked = previous_locked
+            if conflict_message:
+                new_locked = True
             body_json["human_locked"] = new_locked
             history = conn.execute(
                 "SELECT * FROM deviation_rows_v11 WHERE project_id=? AND lot_id=? AND row_id=? "
@@ -224,6 +328,14 @@ class _DeviationMutationMixin(_DeviationBase):
                 except Exception:
                     pass
             result = {**cast(dict[str, Any], self._row(conn, scope, row_id)), "deviation_revision": revision}
+            if conflict_message:
+                result["user_message"] = conflict_message
+                result["warnings"] = [{
+                    "code": "DEVIATION_EDIT_EVIDENCE_PENDING_REVIEW",
+                    "severity": "warning",
+                    "row_id": row_id,
+                    "user_message": conflict_message,
+                }]
             if op:
                 self.repo.remember(conn, scope, actor, "deviation.row.patch", op, request, result)
             return result

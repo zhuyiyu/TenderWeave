@@ -166,7 +166,8 @@ _UNIT_ALTS = "|".join(
 _QUANTITY_RE = re.compile(
     rf"(?<![A-Za-z0-9_.])(?P<num>[-+]?\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_ALTS})(?![A-Za-z0-9_])"
 )
-_CLAUSE_BOUNDARY_CHARS = "，,；;。！？!?\n\r"
+_CLAUSE_BOUNDARY_CHARS = "，,；;。！？!?\n\r/／|｜"
+_UNIT_SLASH_RE = re.compile(r"(?:[A-Za-z]|次|个|条|项|路|台|套|人|份|张|只|颗|块|层|对|芯|核|根|位|倍|组)[/／][sS秒]")
 _METRIC_ALIASES: tuple[tuple[str, str], ...] = tuple(sorted({
     "内存容量": "memory", "系统内存": "memory", "运行内存": "memory", "内存": "memory", "memory": "memory",
     "硬盘容量": "disk", "磁盘容量": "disk", "硬盘": "disk", "磁盘": "disk", "disk": "disk",
@@ -200,12 +201,30 @@ def _resolve_unit(raw_unit: str) -> tuple[str, float, str] | None:
 
 
 def _clause_bounds(raw: str, start: int, end: int) -> tuple[int, int]:
-    left = max(raw.rfind(ch, 0, start) for ch in _CLAUSE_BOUNDARY_CHARS)
+    left = -1
+    for ch in _CLAUSE_BOUNDARY_CHARS:
+        pos = start
+        while True:
+            idx = raw.rfind(ch, 0, pos)
+            if idx < 0:
+                break
+            if ch in "/／" and idx > 0 and _UNIT_SLASH_RE.match(raw, idx - 1):
+                pos = idx
+                continue
+            left = max(left, idx)
+            break
     right = len(raw)
     for ch in _CLAUSE_BOUNDARY_CHARS:
-        pos = raw.find(ch, end)
-        if pos >= 0:
-            right = min(right, pos)
+        pos = end
+        while True:
+            idx = raw.find(ch, pos)
+            if idx < 0:
+                break
+            if ch in "/／" and idx > 0 and _UNIT_SLASH_RE.match(raw, idx - 1):
+                pos = idx + 1
+                continue
+            right = min(right, idx)
+            break
     return left + 1, right
 
 
