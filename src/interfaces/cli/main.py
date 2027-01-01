@@ -169,7 +169,7 @@ def main(
             try:
                 installed = package_version("tenderweave")
             except PackageNotFoundError:
-                installed = "1.1.0"
+                installed = "1.1.1"
         console.print(f"{TW_BRAND} {installed}")
         raise typer.Exit()
     if ctx.invoked_subcommand is None:

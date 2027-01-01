@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import unicodedata
@@ -104,7 +105,7 @@ def _heading_level(text: str, style: str, outline: str) -> int | None:
     t = text.strip()
     if not t or len(t) > 48 or t in {"目录", "目 录"} or "toc" in style.casefold() or re.search(r"(?:\.{3,}|…{2,})", t):
         return None
-    hm, pats = re.match(r"^(?:heading|标题)\s*([1-9])$", style, re.I), [(r"^第[一二三四五六七八九十百\d]+章\s*\S.*$", 1), (r"^第[一二三四五六七八九十百\d]+节\s*\S.*$", 2), (r"^([一二三四五六七八九十]+|\d{1,2})[、.]\s*[^，。；;]{1,30}$", 1)]
+    hm, pats = re.match(r"^(?:heading|标题)\s*([1-9])$", style, re.I), [(r"^第[一二三四五六七八九十百\d]+章(?:\s+\S.*|[：:]\s*\S.*)?$", 1), (r"^第[一二三四五六七八九十百\d]+节(?:\s+\S.*|[：:]\s*\S.*)?$", 2), (r"^([一二三四五六七八九十]+|\d{1,2})[、.]\s*[^，。；;]{1,30}$", 1)]
     m4 = re.match(r"^\d+\.\d+(?:\.\d+)?\s+\S.{0,30}$", t)
     return int(hm.group(1)) if hm else (min(9, int(outline) + 1) if outline.isdigit() else next((lv for pat, lv in pats if re.match(pat, t)), min(4, len(t.split()[0].split("."))) if (m4 and not t.endswith("。")) else None))
 
@@ -116,20 +117,31 @@ def _iter_blocks(container: Any) -> Any:
         elif local in {"sdt", "sdtContent", "customXml", "ins", "moveTo"}:
             yield from _iter_blocks(child)
 
-def _parse_docx(raw_path: str | Path, field: str = "bid_docx") -> dict[str, Any]:
-    path = _check_path(raw_path, field, ".docx")
-    _req(zipfile.is_zipfile(path), f"{field} 不是合法的 .docx ZIP 文件：{path.name}", field)
-    forensic = submission_forensics(path.read_bytes())
+def _parse_docx_bytes(data: bytes, label: str, field: str = "bid_docx") -> dict[str, Any]:
+    """Parse DOCX bytes in true body order with comments/revisions/links/image counts."""
+    if not zipfile.is_zipfile(io.BytesIO(data)):
+        raise InvalidInputError(f"{field} 不是合法的 .docx ZIP 文件：{label}", field)
+    forensic = submission_forensics(data)
     try:
-        with zipfile.ZipFile(path) as zf:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
             names = set(zf.namelist())
             _req(not any(n.startswith("../") or n.startswith("/") for n in names), f"{field} ZIP 包含非法路径穿越项", field)
             _req("word/document.xml" in names, f"{field} 缺少 word/document.xml", field)
             root = SafeET.fromstring(zf.read("word/document.xml"))
             body = root.find(f"{_W}body")
             _req(body is not None, f"{field} 缺少文档正文 w:body", field)
-            rels ={str (r .get ("Id")or ""):str (r .get ("Target")or "")for r in (SafeET .fromstring (zf .read ("word/_rels/document.xml.rels")).iter (f"{_REL }Relationship")if "word/_rels/document.xml.rels"in names else ())if r .get ("TargetMode","Internal")=="External"and str (r .get ("Type")or "").endswith ("/hyperlink")}
-            cc_ids = {str(c.get(f"{_W}id") or "") for c in SafeET.fromstring(zf.read("word/comments.xml")).iter(f"{_W}comment")} if "word/comments.xml" in names else set()
+            rels = {
+                str(r.get("Id") or ""): str(r.get("Target") or "")
+                for r in (
+                    SafeET.fromstring(zf.read("word/_rels/document.xml.rels")).iter(f"{_REL}Relationship")
+                    if "word/_rels/document.xml.rels" in names else ()
+                )
+                if r.get("TargetMode", "Internal") == "External" and str(r.get("Type") or "").endswith("/hyperlink")
+            }
+            cc_ids = {
+                str(c.get(f"{_W}id") or "")
+                for c in SafeET.fromstring(zf.read("word/comments.xml")).iter(f"{_W}comment")
+            } if "word/comments.xml" in names else set()
     except (zipfile.BadZipFile, ET.ParseError, DefusedXmlException, OSError, ValueError) as exc:
         raise InvalidInputError(f"{field} 文档 XML 损坏无法解析：{exc}", field=field) from exc
     assert body is not None
@@ -137,31 +149,81 @@ def _parse_docx(raw_path: str | Path, field: str = "bid_docx") -> dict[str, Any]
     cur_ch, rev_set = "未分章", {_W + t for t in ("ins", "del", "moveFrom", "moveTo")}
     ref_cids: set[str] = set()
     for el in _iter_blocks(body):
-        rev_n, hrefs = sum(1 for s in el.iter() if s.tag in rev_set), [rels[str(h.get(f"{_R}id"))] for h in el.iter(f"{_W}hyperlink") if str(h.get(f"{_R}id")) in rels]
+        rev_n = sum(1 for s in el.iter() if s.tag in rev_set)
+        hrefs = [rels[str(h.get(f"{_R}id"))] for h in el.iter(f"{_W}hyperlink") if str(h.get(f"{_R}id")) in rels]
         ref_cids.update(str(c.get(f"{_W}id") or "") for c in el.iter(f"{_W}commentRangeStart"))
         ref_cids.update(str(c.get(f"{_W}id") or "") for c in el.iter(f"{_W}commentReference"))
         ref_cids.discard("")
         if str(el.tag) == f"{_W}p":
-            b_cids = sorted({str(c.get(f"{_W}id") or "") for c in el.iter(f"{_W}commentRangeStart")} | {str(c.get(f"{_W}id") or "") for c in el.iter(f"{_W}commentReference")} - {""})
+            b_cids = sorted(
+                ({str(c.get(f"{_W}id") or "") for c in el.iter(f"{_W}commentRangeStart")}
+                 | {str(c.get(f"{_W}id") or "") for c in el.iter(f"{_W}commentReference")}) - {""}
+            )
             c_n = len(b_cids)
-            text, ps, ol = _node_text(el, True).strip(), el.find(f"{_W}pPr/{_W}pStyle"), el.find(f"{_W}pPr/{_W}outlineLvl")
-            lv = _heading_level(text, str(ps.get(f"{_W}val") or "") if ps is not None else "", str(ol.get(f"{_W}val") or "") if ol is not None else "")
+            text = _node_text(el, True).strip()
+            ps, ol = el.find(f"{_W}pPr/{_W}pStyle"), el.find(f"{_W}pPr/{_W}outlineLvl")
+            lv = _heading_level(
+                text,
+                str(ps.get(f"{_W}val") or "") if ps is not None else "",
+                str(ol.get(f"{_W}val") or "") if ol is not None else "",
+            )
             if lv is not None and text:
                 stack = {**{k: v for k, v in stack.items() if k < lv}, lv: text}
-                cur_ch, all_ch = (text if lv == 1 else cur_ch), (all_ch + [text] if lv == 1 and text not in all_ch else all_ch)
+                cur_ch = text if lv == 1 else cur_ch
+                if lv == 1 and text not in all_ch:
+                    all_ch.append(text)
             if text or rev_n or c_n:
-                blocks.append({"chapter": cur_ch, "headings": " / ".join(stack.values()), "location": f"段落{len(blocks) + 1}", "text": text, "comment_ids": b_cids, "comment_count": c_n, "rev_count": rev_n, "hrefs": hrefs})
+                blocks.append({
+                    "chapter": cur_ch,
+                    "headings": " / ".join(stack.values()),
+                    "location": f"段落{len(blocks) + 1}",
+                    "text": text,
+                    "comment_ids": b_cids,
+                    "comment_count": c_n,
+                    "rev_count": rev_n,
+                    "hrefs": hrefs,
+                })
         else:
             rows = [[_clean_val(_node_text(tc, True)) for tc in tr.findall(f"{_W}tc")] for tr in el.findall(f"{_W}tr")]
             lines = [" | ".join(c for i, c in enumerate(cells) if c and (i == 0 or c != cells[i - 1])) for cells in rows]
             for ri, (line, tr) in enumerate(zip(lines, el.findall(f"{_W}tr"), strict=False), 1):
-                r_cids = sorted({str(c.get(f"{_W}id") or "") for c in tr.iter(f"{_W}commentRangeStart")} | {str(c.get(f"{_W}id") or "") for c in tr.iter(f"{_W}commentReference")} - {""})
+                r_cids = sorted(
+                    ({str(c.get(f"{_W}id") or "") for c in tr.iter(f"{_W}commentRangeStart")}
+                     | {str(c.get(f"{_W}id") or "") for c in tr.iter(f"{_W}commentReference")}) - {""}
+                )
                 if line or rev_n or r_cids:
-                    blocks.append({"chapter": cur_ch, "headings": " / ".join(stack.values()), "location": f"表格行{ri}", "text": line, "comment_ids": r_cids, "comment_count": len(r_cids), "rev_count": rev_n, "hrefs": hrefs})
+                    blocks.append({
+                        "chapter": cur_ch,
+                        "headings": " / ".join(stack.values()),
+                        "location": f"表格行{ri}",
+                        "text": line,
+                        "comment_ids": r_cids,
+                        "comment_count": len(r_cids),
+                        "rev_count": rev_n,
+                        "hrefs": hrefs,
+                    })
             tables.extend([{"chapter": cur_ch, "headers": rows[0], "rows": rows[1:]}] if rows else [])
     all_cids = cc_ids | ref_cids
-    imgs = sum(1 for b in root.iter(f"{_A}blip") if b.get(f"{_R}embed") or b.get(f"{_R}link")) + sum(1 for v in root.iter(f"{_V}imagedata") if v.get(f"{_R}id"))
-    return {"path":str (path ),"blocks":blocks ,"tables":tables ,"all_chapters":all_ch ,"comment_count":len(all_cids) ,"comment_refs":len(ref_cids) ,"unreferenced_comment_ids":sorted(cc_ids - ref_cids) ,"revision_count":sum (1 for s in body .iter ()if s .tag in rev_set ),"external_links":sorted ({u for u in rels .values ()if u .startswith (("http://","https://"))}),"image_count":int (imgs ),"submission_forensics":forensic }
+    imgs = sum(1 for b in root.iter(f"{_A}blip") if b.get(f"{_R}embed") or b.get(f"{_R}link"))
+    imgs += sum(1 for v in root.iter(f"{_V}imagedata") if v.get(f"{_R}id"))
+    return {
+        "path": label,
+        "blocks": blocks,
+        "tables": tables,
+        "all_chapters": all_ch,
+        "comment_count": len(all_cids),
+        "comment_refs": len(ref_cids),
+        "unreferenced_comment_ids": sorted(cc_ids - ref_cids),
+        "revision_count": sum(1 for s in body.iter() if s.tag in rev_set),
+        "external_links": sorted({u for u in rels.values() if u.startswith(("http://", "https://"))}),
+        "image_count": int(imgs),
+        "submission_forensics": forensic,
+    }
+
+
+def _parse_docx(raw_path: str | Path, field: str = "bid_docx") -> dict[str, Any]:
+    path = _check_path(raw_path, field, ".docx")
+    return _parse_docx_bytes(path.read_bytes(), str(path), field)
 
 def _block_vendor(block: Mapping[str, Any], vendors: Sequence[str]) -> str:
     hay = _compact(f"{block.get('chapter', '')} {block.get('headings', '')} {block.get('text', '')}")
