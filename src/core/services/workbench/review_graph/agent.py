@@ -361,7 +361,11 @@ def _looks_like_doc_path(value: str) -> bool:
     text = value.strip()
     if not text or "\n" in text or "\r" in text or len(text) > 512:
         return False
-    return Path(text).suffix.lower() in {".docx", ".pdf", ".doc", ".xlsx", ".txt", ".md"}
+    if Path(text).suffix.lower() in {".docx", ".pdf", ".doc", ".xlsx", ".txt", ".md"}:
+        return True
+    if re.match(r"^(?:/|~/|\./|\.\./|\\\\|[A-Za-z]:[\\/])", text):
+        return True
+    return bool(re.search(r"[/\\]", text) and not re.search(r"[\s，。；;：:、\u4e00-\u9fff]", text))
 
 
 def _tender_path_docs(raw: str, field: str) -> tuple[list[dict[str, Any]], str | None, str | None]:
@@ -546,23 +550,86 @@ def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any) -> tuple[bool, li
     reqs: list[dict[str, Any]] = []
     docs: list[dict[str, Any]] = []
     tpath, tsha = None, None
+    seen_paths: set[str] = set()
+
+    def add_path_docs(value: str) -> None:
+        nonlocal tpath, tsha
+        key = value.strip()
+        if not key or key in seen_paths:
+            return
+        seen_paths.add(key)
+        parsed_docs, path, sha = _tender_path_docs(key, "tender_basis")
+        docs.extend(parsed_docs)
+        if path:
+            tpath, tsha = path, sha
+
+    def add_basis_string(value: str, idx: int, meta: dict[str, Any] | None = None) -> bool:
+        if not isinstance(value, str) or not value.strip():
+            return False
+        if _looks_like_doc_path(value):
+            add_path_docs(value)
+            return True
+        if not _substantive(value):
+            return False
+        row: dict[str, Any] = {"id": f"T{idx}", "chapter": "招标依据", "location": f"依据{idx}", "text": value.strip()}
+        if meta:
+            row.update({k: v for k, v in meta.items() if v})
+        docs.append(row)
+        return True
 
     def add_req(x: Any, idx: int) -> None:
         if isinstance(x, str):
+            if _looks_like_doc_path(x):
+                add_path_docs(x)
+                return
             reqs.append({"req_id": f"TREQ-{idx:03d}", "title": "", "quote": x, "source_quote": x})
         elif isinstance(x, dict):
-            q = str(x.get("quote") or x.get("source_quote") or x.get("title") or "")
+            q_raw = str(x.get("quote") or x.get("source_quote") or x.get("title") or "")
+            if q_raw.strip() and _looks_like_doc_path(q_raw):
+                add_path_docs(q_raw)
+                return
+            q = q_raw
             reqs.append({**x, "req_id": str(x.get("req_id") or f"TREQ-{idx:03d}"), "title": str(x.get("title") or ""), "quote": q, "source_quote": str(x.get("source_quote") or q), "requirement_level": str(x.get("requirement_level") or x.get("level") or "normal"), "requirement_domain": str(x.get("requirement_domain") or x.get("domain") or "technical"), "clause_label": str(x.get("clause_label") or "")})
 
-    def add_basis_string(value: str, idx: int) -> None:
-        nonlocal tpath, tsha
-        if _looks_like_doc_path(value):
-            parsed_docs, path, sha = _tender_path_docs(value, "tender_basis")
-            docs.extend(parsed_docs)
-            if path:
-                tpath, tsha = path, sha
-        elif _substantive(value):
-            docs.append({"id": f"T{idx}", "chapter": "招标依据", "location": f"依据{idx}", "text": value.strip()})
+    def add_basis_dict(x: dict[str, Any], idx: int) -> None:
+        meta = {"chapter": str(x.get("chapter") or ""), "location": str(x.get("location") or "")}
+        path_seen = False
+        path_field = x.get("path")
+        if isinstance(path_field, str) and path_field.strip():
+            add_path_docs(path_field)
+            path_seen = True
+        quote_fields = [k for k in ("quote", "source_quote") if isinstance(x.get(k), str) and x[k].strip()]
+        nonpath_quotes: list[str] = []
+        for key in quote_fields:
+            val = str(x[key])
+            if _looks_like_doc_path(val):
+                add_path_docs(val)
+                path_seen = True
+            else:
+                nonpath_quotes.append(val)
+        for key in ("text", "content"):
+            val = x.get(key)
+            if isinstance(val, str) and val.strip():
+                if _looks_like_doc_path(val):
+                    add_path_docs(val)
+                    path_seen = True
+                elif _substantive(val):
+                    add_basis_string(val, idx, meta)
+        if nonpath_quotes:
+            req_obj = dict(x)
+            for key in ("quote", "source_quote"):
+                if isinstance(req_obj.get(key), str) and _looks_like_doc_path(str(req_obj[key])):
+                    req_obj.pop(key, None)
+            if not req_obj.get("quote") and not req_obj.get("source_quote"):
+                req_obj["quote"] = nonpath_quotes[0]
+            add_req(req_obj, len(reqs) + 1)
+        elif not quote_fields and not path_seen:
+            title = x.get("title")
+            if isinstance(title, str) and title.strip():
+                if _looks_like_doc_path(title):
+                    add_path_docs(title)
+                elif _substantive(title):
+                    add_req(x, len(reqs) + 1)
 
     raw_req = spec.get("tender_requirements")
     if isinstance(raw_req, list):
@@ -576,16 +643,22 @@ def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any) -> tuple[bool, li
             if isinstance(x, str):
                 add_basis_string(x, i)
             elif isinstance(x, dict):
-                if x.get("quote") or x.get("source_quote"):
-                    add_req(x, len(reqs) + 1)
-                else:
-                    docs.append({"id": f"T{i}", "chapter": str(x.get("chapter") or "招标依据"), "location": str(x.get("location") or f"依据{i}"), "text": str(x.get("text") or "")})
+                add_basis_dict(x, i)
     elif isinstance(tb, dict):
         if isinstance(tb.get("requirements"), list):
             for i, x in enumerate(tb["requirements"], 1):
                 add_req(x, i)
-        if isinstance(tb.get("text"), str) and tb["text"].strip():
-            add_basis_string(tb["text"], 1)
+        for key in ("path", "text", "content"):
+            val = tb.get(key)
+            if isinstance(val, str) and val.strip():
+                add_basis_string(val, 1, {"chapter": str(tb.get("chapter") or ""), "location": str(tb.get("location") or "")})
+        for key in ("quote", "source_quote"):
+            val = tb.get(key)
+            if isinstance(val, str) and val.strip():
+                if _looks_like_doc_path(val):
+                    add_path_docs(val)
+                else:
+                    add_req({**tb, "quote": val}, len(reqs) + 1)
     for key in ("tender_docx", "tender_file", "tender_path"):
         raw = spec.get(key)
         if isinstance(raw, str) and raw.strip():
@@ -1294,7 +1367,7 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
         add_anom("NO_TENDER_BASIS", "无招标依据，仅审内部一致性")
     if not scope_complete:
         add_anom("PARTIAL_REVIEW_SCOPE", "仅局部审查，不得宣称整本合格")
-    extra: dict[str, Any] = {"findings": findings, "finding_count": len(findings), "checked_ids": checked_ids, "unchecked_ids": [str(t.get("id") or "") for t in unchecked], "unverified_scope": unv, "visual_coverage": visual, "visual_verified": visual_ok, "image_audit": image_audit, "independence": indep, "reviewer_session": indep["reviewer_session"], "writer_session": indep["writer_session"], "sessions_distinct": indep["sessions_distinct"], "review_mode": indep["review_mode"], "independent_review": indep["independent_review"], "independence_verified": indep["independence_verified"], "pending_independent_review": indep["pending_independent_review"], "has_tender_basis": has_tender, "tender_basis_available": has_tender, "scope_boundary": sb, "scope_complete": scope_complete, "partial_review": not scope_complete, "visual_assets_count": len(pkt.get("visual_assets") or []), "review_part": pkt.get("review_part") or {}, "evidence_fact_unchanged": True}
+    extra: dict[str, Any] = {"findings": findings, "finding_count": len(findings), "checked_ids": checked_ids, "unchecked_ids": [str(t.get("id") or "") for t in unchecked], "unverified_scope": list(unv), "unreviewed_scope": list(unv), "visual_coverage": visual, "visual_verified": visual_ok, "image_audit": image_audit, "independence": indep, "reviewer_session": indep["reviewer_session"], "writer_session": indep["writer_session"], "sessions_distinct": indep["sessions_distinct"], "review_mode": indep["review_mode"], "independent_review": indep["independent_review"], "independence_verified": indep["independence_verified"], "pending_independent_review": indep["pending_independent_review"], "has_tender_basis": has_tender, "tender_basis_available": has_tender, "scope_boundary": sb, "scope_complete": scope_complete, "partial_review": not scope_complete, "visual_assets_count": len(pkt.get("visual_assets") or []), "review_part": pkt.get("review_part") or {}, "evidence_fact_unchanged": True}
     if kind == "review.recheck":
         prev = [dict(x) for x in pkt.get("prev_findings") or []]
         decisions = _parse_decisions(result.get("human_decisions") if result.get("human_decisions") is not None else (result.get("dispositions") if result.get("dispositions") is not None else result.get("decisions")))
@@ -1391,7 +1464,8 @@ def _aggregate_review_drs(kind: str, drs: list[dict[str, Any]]) -> dict[str, Any
     for x in unv:
         if x not in ded:
             ded.append(x)
-    out["unverified_scope"] = ded
+    out["unverified_scope"] = list(ded)
+    out["unreviewed_scope"] = list(ded)
     indep_ok = all(bool(dr.get("independence_verified")) for dr in drs)
     independent = all(bool(dr.get("independent_review")) for dr in drs)
     pending = any(bool(dr.get("pending_independent_review")) for dr in drs) or not indep_ok
@@ -1494,7 +1568,7 @@ def _publish(kind: str, paths: Any, conn: Any, scope: Any, actor: Any, m: dict[s
 
 def _extra(conn: Any, scope: Any, m: dict[str, Any]) -> dict[str, Any]:
     saved = m.get("last_finish_receipt") or {}
-    keys = ("review_kind", "findings", "finding_count", "checked_ids", "unchecked_ids", "unverified_scope", "visual_coverage", "visual_verified", "image_audit", "independence", "reviewer_session", "writer_session", "review_mode", "independent_review", "independence_verified", "pending_independent_review", "has_tender_basis", "tender_basis_available", "scope_boundary", "whole_book_pass_allowed", "compliance_claim_allowed", "claim_reasons", "dispositions", "disposition_counts", "disposition_summary", "human_decisions", "human_decision_count", "evidence_fact_unchanged", "report_path", "review_part_count", "review_parts", "visual_assets_count", "review_part")
+    keys = ("review_kind", "findings", "finding_count", "checked_ids", "unchecked_ids", "unverified_scope", "unreviewed_scope", "visual_coverage", "visual_verified", "image_audit", "independence", "reviewer_session", "writer_session", "review_mode", "independent_review", "independence_verified", "pending_independent_review", "has_tender_basis", "tender_basis_available", "scope_boundary", "whole_book_pass_allowed", "compliance_claim_allowed", "claim_reasons", "dispositions", "disposition_counts", "disposition_summary", "human_decisions", "human_decision_count", "evidence_fact_unchanged", "report_path", "review_part_count", "review_parts", "visual_assets_count", "review_part")
     return {k: saved[k] for k in keys if k in saved}
 
 
