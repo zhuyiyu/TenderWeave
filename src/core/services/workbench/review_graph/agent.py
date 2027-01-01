@@ -74,9 +74,87 @@ def _clean_tender(reqs: list[dict[str, Any]], docs: list[dict[str, Any]]) -> tup
     return out_reqs, out_docs
 
 
+_REASON_USER_MESSAGES = {
+    "quote_not_in_bid_ref": "这条审查发现引用的句子不在它所指向的那段标书原文里（可能引用了别的章节），为避免错挂位置这条没有采纳；请核对这句话实际所在的段落或块编号后重新提交。",
+    "bid_ref_chapter_mismatch": "这条审查发现标注的章节和它指向的正文块实际所属章节不一致，系统已拦截跨章错引；请核对原文所在的真实章节并统一位置后重新提交。",
+    "bid_ref_location_mismatch": "这条审查发现同时给了块编号和段落位置，但两者对不上（指向了不同的段落），为避免标错位置未采纳；请只保留正确的段落位置或让两者保持一致后重试。",
+    "target_id_conflict": "这条审查发现里填写的几个块编号互相矛盾，系统无法确定该看哪一块；请只保留一个正确的块编号后重新提交。",
+    "target_id_unknown": "这条审查发现指定的块编号在本次待审文件里不存在，未采纳；请对照本次任务包给出的目标编号重新填写。",
+    "bid_ref_ambiguous": "这条审查发现给出的位置同时对应了好几个正文块，无法确定具体是哪一段，本次未采纳；请补充具体的块编号（如 B0001）或完整章节加段落号后重试。",
+    "bid_ref_needs_block": "这条审查发现只写了章节名，没有指明具体段落、表格行或页码，无法准确定位原文；请补上具体段落位置或块编号后重新提交。",
+    "bid_ref_unresolved": "这条审查发现写明的原文位置在本次待审文件里找不到，该条未采纳；请对照任务包里的块编号和段落位置重新核对后填写。",
+    "tender_quote_not_found": "这条审查发现标注的招标依据原句在你提供的招标原文里没有找到，可能是记错原句或引错了资料，该条未采纳；请从招标原文复制准确的句子后再提交。",
+}
+
+
+def _error_user_message(msg: str, *, code: str | None = None, field: str | None = None, details: dict[str, Any] | None = None) -> str:
+    det = details or {}
+    reason = str(det.get("reason") or "")
+    if reason in _REASON_USER_MESSAGES:
+        return _REASON_USER_MESSAGES[reason]
+    if reason == "stale_review_input":
+        return "审查期间输入文件被修改或已不可读，为避免把过期的审查结论写进新稿，本次发布已取消；请基于最新文件重新准备审查任务并重新执行。"
+    if code == "REVIEW_BID_QUOTE_REQUIRED":
+        return "这条审查发现只引用了招标要求，没有给出投标文件里对应的原文句子，无法定位问题出在哪里，未采纳；请补上投标文件中的原句后重试。"
+    if code == "REVIEW_QUOTE_REQUIRED" or "缺少 quotes" in msg:
+        return "这条审查发现没有附上标书里的原文句子，无法核实问题依据，未采纳；请从所指位置复制原文片段填入后重试。"
+    if code == "REVIEW_CHECKED_ID_UNKNOWN" or field == "checked_ids":
+        return "已检查范围里包含了本次任务包之外或写错的块编号，本次提交未接收；请只填写本次任务包中实际检查过的目标编号。"
+    if code == "EMPTY_REVIEW_SCOPE":
+        return "你选择的审查范围内没有可审的正文内容，本次没有生成审查任务；请检查章节筛选条件是否过窄，或确认标书正文不为空后再试。"
+    if field == "visual_coverage":
+        return "图片核验填写的格式不对（应为对象，且图片数量为整数），本次未接收；请按实际查看的图片张数和核验状态重新填写。"
+    if field == "max_rounds":
+        return "复审轮次最多只能设为 1 或 2 轮，本次设置未生效；请把复审轮次改成 1 或 2 后重试。"
+    if field in {"prev_findings", "dispositions"}:
+        if "引用了不存在的上轮缺陷" in msg:
+            return "人工处置里引用了上轮清单中不存在的缺陷编号，本次未处理；请核对上轮缺陷编号后再提交。"
+        if "状态非法" in msg:
+            return "人工处置决定的状态写法不对，本次未处理；请改用已修复、待补、转商务、接受风险等规定状态后重试。"
+        return "上轮缺陷清单或人工处置记录缺失或格式不对，本次未处理；请核对上轮缺陷清单内容和处置状态格式后重试。"
+    if "字节数超过" in msg or "超过大小限制" in msg:
+        return "提供的文件或提交的结果超过了允许的大小上限，本次未处理；请精简超长内容或按分片大小拆分后重新提交。"
+    if "input_digest" in msg:
+        return "提交的结果与本次领取的任务包对不上（可能拿错了其他任务的结果），为避免张冠李戴未接收；请重新领取当前任务包并基于它填写后再提交。"
+    if "skipped/unread" in msg:
+        return "盲审要求如实覆盖任务范围内的内容，不能把未看的部分写成跳过或未读，本次未接收；请完成检查，或把确实未审的部分如实写入未审范围说明后重试。"
+    if field == "bid_docx" or "文件" in msg and ("不存在" in msg or "路径" in msg or "PDF 无法解析" in msg):
+        return "找不到可读取的标书文件，或文件格式/内容不符合要求，本次审查未能开始；请检查文件路径是否正确、是否为可正常打开的 Word/PDF 后重试。"
+    if field == "file" or "不是合法 UTF-8 JSON" in msg or "JSON 根节点" in msg:
+        return "任务说明文件或参数文件无法读取、不是有效的 JSON 格式，本次未执行；请检查文件路径与内容格式后重新提供。"
+    if "路径非法" in msg or "路径" in msg and "非法" in msg:
+        return "文件路径写法不合法（例如含有上级目录跳转符号），本次未处理；请改用正常、明确的文件路径后重试。"
+    if field == "findings" or msg.startswith("findings["):
+        if "缺少 bid_ref" in msg:
+            return "有审查发现没写明问题出在投标文件哪个位置，无法核实，该条未采纳；请补上块编号、章节或段落位置后重试。"
+        if "缺少 rule" in msg:
+            return "有审查发现缺少规则或问题类别名称，无法归类，该条未采纳；请补上规则名称后重试。"
+        if "severity" in msg:
+            return "有审查发现的严重程度写法不对，该条未采纳；请使用严重、高、中、低之一后重试。"
+        if "缺少 issue" in msg:
+            return "有审查发现没写具体是什么问题，该条未采纳；请用一句话说明问题所在后重试。"
+        if "confidence" in msg:
+            return "有审查发现的把握度不是 0 到 1 之间的数字，该条未采纳；请改成 0 到 1 之间的小数后重试。"
+        if "finding_id" in msg and "重复" in msg:
+            return "本次提交里有两条审查发现用了同一个编号，无法区分，本次未接收；请为每条发现使用不同编号后重试。"
+        return "某条审查发现的内容格式不符合要求，本次未采纳；请对照任务包给出的结果模板补全字段后重新提交。"
+    clean = re.sub(r"findings\[\d+\]", "该条审查发现", msg)
+    clean = re.sub(r"[A-Za-z_][A-Za-z0-9_]{2,}", "", clean)
+    clean = re.sub(r"\s{2,}", " ", clean).strip(" ：:（）()")
+    if len(clean) < 4 or not re.search(r"[\u4e00-\u9fff]", clean):
+        return "本次审查提交的参数或内容未通过校验，对应步骤尚未完成；请对照任务包里的填写说明核对输入后重新提交。"
+    return f"本次审查请求未通过校验：{clean}。对应内容尚未生效，请按上述说明修正后重试；如无法确认，请对照任务包填写说明核对。"
+
+
+def _input_error(msg: str, *, code: str | None = None, field: str | None = None, details: dict[str, Any] | None = None) -> InvalidInputError:
+    det = dict(details or {})
+    det.setdefault("user_message", _error_user_message(msg, code=code, field=field, details=det))
+    return InvalidInputError(msg, code=code, field=field, details=det)
+
+
 def _need(bad: Any, msg: str, *, code: str | None = None, field: str | None = None, details: dict[str, Any] | None = None) -> None:
     if bad:
-        raise InvalidInputError(msg, code=code, field=field, details=details)
+        raise _input_error(msg, code=code, field=field, details=details)
 
 
 def _sha(data: bytes) -> str:
@@ -173,7 +251,7 @@ def _pdf_parse(data: bytes, label: str) -> dict[str, Any]:
             body = "\n".join(lines).strip() or f"（第{pno}页为扫描图像，无文字层）"
             blocks.append({"chapter": cur, "headings": cur, "location": f"第{pno}页", "text": body, "comment_ids": [], "comment_count": 0, "rev_count": 0, "hrefs": [], "page": pno})
     except Exception as exc:
-        raise InvalidInputError(f"PDF 无法解析：{label} ({type(exc).__name__})", field="bid_docx") from exc
+        raise _input_error(f"PDF 无法解析：{label} ({type(exc).__name__})", field="bid_docx", details={"user_message": "这份 PDF 文件已损坏、加密受限或格式异常，系统无法读取正文，本次审查未能开始；请更换可正常打开的 PDF，或转成 Word 后重试。"}) from exc
     return {"path": label, "blocks": blocks, "tables": [], "all_chapters": chapters, "comment_count": 0, "comment_refs": 0, "unreferenced_comment_ids": [], "revision_count": 0, "external_links": [], "image_count": pages, "submission_forensics": {}, "pages": pages, "is_pdf": True}
 
 
@@ -357,15 +435,43 @@ def _assign_visual_assets(assets: list[dict[str, Any]], parts_blocks: list[list[
     return out
 
 
+_DOC_PATH_SUFFIXES = {".docx", ".pdf", ".doc", ".xlsx", ".txt", ".md"}
+_STD_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*(?:/[A-Za-z0-9][A-Za-z0-9.-]*)+$")
+
+
 def _looks_like_doc_path(value: str) -> bool:
     text = value.strip()
-    if not text or "\n" in text or "\r" in text or len(text) > 512:
+    if not text or "\n" in text or "\r" in text or "\x00" in text or len(text) > 512:
         return False
-    if Path(text).suffix.lower() in {".docx", ".pdf", ".doc", ".xlsx", ".txt", ".md"}:
-        return True
-    if re.match(r"^(?:/|~/|\./|\.\./|\\\\|[A-Za-z]:[\\/])", text):
-        return True
-    return bool(re.search(r"[/\\]", text) and not re.search(r"[\s，。；;：:、\u4e00-\u9fff]", text))
+    # Sentence punctuation marks natural-language prose, never a bare file path.
+    if re.search(r"[，。；;：!?！？]", text):
+        return False
+    has_prefix = bool(re.match(r"^(?:/|~/|\./|\.\./|\\\\|[A-Za-z]:[\\/])", text))
+    if has_prefix:
+        # Path prefix followed by a Chinese clause is prose (e.g. "/etc/nginx/conf.d 配置应自动备份").
+        return not re.search(r"\s+[\u4e00-\u9fff]", text)
+    suffix = Path(text).suffix.lower()
+    try:
+        if suffix in _DOC_PATH_SUFFIXES and not re.search(r"\s", text):
+            p = Path(text).expanduser()
+            if p.is_file() and not p.is_symlink():
+                return True
+    except OSError:
+        pass
+    if re.search(r"\s", text):
+        # Bare phrases with spaces such as "Deliver reports in .pdf" or "提供 .docx/.pdf 双格式报告".
+        return False
+    if suffix in _DOC_PATH_SUFFIXES:
+        stem = text[: len(text) - len(Path(text).suffix)]
+        # Sentences ending in a bare extension like "交付文件格式必须为.docx" are prose, not filenames.
+        return not (
+            stem.endswith(("为", "于", "成", "式", "在", "用", "按", "以", "出"))
+            or re.search(r"(必须|应当|应该|不得|不能|限于|仅限|导出|保存|转换)$", stem) is not None
+        )
+    if "/" in text or "\\" in text:
+        # Standards and protocol names such as GB/T22239-2019 or HL7/FHIR, not paths.
+        return not (_STD_CODE_RE.fullmatch(text) or re.search(r"[\u4e00-\u9fff]", text))
+    return False
 
 
 def _tender_path_docs(raw: str, field: str) -> tuple[list[dict[str, Any]], str | None, str | None]:
@@ -426,7 +532,7 @@ def _spec(fn: str, data: bytes) -> dict[str, Any]:
     try:
         obj = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        raise InvalidInputError("任务规格 --file 不是合法 UTF-8 JSON", field="file") from exc
+        raise _input_error("任务规格 --file 不是合法 UTF-8 JSON", field="file") from exc
     _need(not isinstance(obj, dict), "任务规格 JSON 根节点须为对象", field="file")
     return obj
 
@@ -452,7 +558,7 @@ def _strings(value: Any) -> list[str]:
 def _ref_parts(ref: Any) -> tuple[str, str, str]:
     if isinstance(ref, dict):
         ch = str(ref.get("chapter") or "").strip()
-        loc = str(ref.get("location") or ref.get("block_id") or ref.get("paragraph") or ref.get("ref") or ref.get("label") or "").strip()
+        loc = str(ref.get("location") or ref.get("target_id") or ref.get("block_id") or ref.get("paragraph") or ref.get("ref") or ref.get("label") or "").strip()
         q = str(ref.get("quote") or ref.get("evidence") or ref.get("text") or "").strip()
         return ch, loc, q
     text = str(ref or "").strip()
@@ -467,14 +573,27 @@ def _ref_text(ref: Any) -> str:
 
 
 def _finding_quotes(raw: dict[str, Any]) -> list[str]:
+    """Bid quotes only: never merge tender_ref/tender_quote text into bid evidence quotes."""
     vals: list[str] = []
-    for key in ("quotes", "quote", "evidence", "source_quote", "bid_quote", "tender_quote"):
+    for key in ("quotes", "quote", "evidence", "source_quote", "bid_quote"):
         if key in raw:
             vals.extend(_strings(raw[key]))
-    for key in ("bid_ref", "tender_ref"):
-        ref = raw.get(key)
-        if isinstance(ref, dict) and ref.get("quote"):
-            vals.extend(_strings(ref.get("quote")))
+    ref = raw.get("bid_ref")
+    if isinstance(ref, dict) and ref.get("quote"):
+        vals.extend(_strings(ref.get("quote")))
+    return list(dict.fromkeys(vals))
+
+
+def _tender_finding_quotes(raw: dict[str, Any]) -> list[str]:
+    """Quotes that originate from the tender basis (tender_ref.quote / tender_quote)."""
+    vals: list[str] = []
+    if "tender_quote" in raw:
+        vals.extend(_strings(raw.get("tender_quote")))
+    tref = raw.get("tender_ref") if raw.get("tender_ref") is not None else raw.get("tender_location")
+    if isinstance(tref, dict):
+        q = tref.get("quote") or tref.get("evidence")
+        if q:
+            vals.extend(_strings(q))
     return list(dict.fromkeys(vals))
 
 
@@ -511,7 +630,7 @@ def _load_prev(raw: Any, field: str = "prev_findings") -> tuple[list[dict[str, A
         try:
             obj = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError) as exc:
-            raise InvalidInputError(f"{field} 不是合法 UTF-8 JSON", field=field) from exc
+            raise _input_error(f"{field} 不是合法 UTF-8 JSON", field=field) from exc
         path, sha = str(p), _sha(p.read_bytes())
     else:
         obj = raw
@@ -543,7 +662,7 @@ def _scope_spec(spec: dict[str, Any]) -> tuple[list[str], list[str], bool, int, 
     return includes, vendors, only_disq, max_rounds, str(declared)
 
 
-def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str | None, str | None]:
+def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any, _warnings: list[dict[str, Any]] | None = None) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], str | None, str | None]:
     flag = spec.get("has_tender_basis", spec.get("tender_basis_available"))
     if flag is False:
         return False, [], [], None, None
@@ -551,23 +670,44 @@ def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any) -> tuple[bool, li
     docs: list[dict[str, Any]] = []
     tpath, tsha = None, None
     seen_paths: set[str] = set()
+    resolved_keys: set[str] = set()
+    warn_sink = _warnings if _warnings is not None else []
 
-    def add_path_docs(value: str) -> None:
+    def add_path_docs(value: str) -> bool:
         nonlocal tpath, tsha
         key = value.strip()
-        if not key or key in seen_paths:
-            return
+        if not key:
+            return False
+        if key in seen_paths:
+            return key in resolved_keys
         seen_paths.add(key)
         parsed_docs, path, sha = _tender_path_docs(key, "tender_basis")
         docs.extend(parsed_docs)
         if path:
             tpath, tsha = path, sha
+            resolved_keys.add(key)
+            return True
+        return False
+
+    def add_path_checked(value: str) -> bool:
+        ok_path = add_path_docs(value)
+        if not ok_path:
+            shown = value.strip()[:60]
+            warn_sink.append({
+                "code": "TENDER_BASIS_PATH_UNREADABLE",
+                "severity": "warning",
+                "target_id": "tender_basis",
+                "evidence": value.strip()[:120],
+                "auto_fixable": False,
+                "user_message": f"指定的招标依据文件不存在或无法读取，请检查路径（{shown}）。系统没有把这串路径文字当作招标正文使用，本次会继续审查标书内部一致性；请确认文件已上传、路径正确且为可读取的 Word/PDF/文本后重新提供。",
+            })
+        return ok_path
 
     def add_basis_string(value: str, idx: int, meta: dict[str, Any] | None = None) -> bool:
         if not isinstance(value, str) or not value.strip():
             return False
         if _looks_like_doc_path(value):
-            add_path_docs(value)
+            add_path_checked(value)
             return True
         if not _substantive(value):
             return False
@@ -580,13 +720,13 @@ def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any) -> tuple[bool, li
     def add_req(x: Any, idx: int) -> None:
         if isinstance(x, str):
             if _looks_like_doc_path(x):
-                add_path_docs(x)
+                add_path_checked(x)
                 return
             reqs.append({"req_id": f"TREQ-{idx:03d}", "title": "", "quote": x, "source_quote": x})
         elif isinstance(x, dict):
             q_raw = str(x.get("quote") or x.get("source_quote") or x.get("title") or "")
             if q_raw.strip() and _looks_like_doc_path(q_raw):
-                add_path_docs(q_raw)
+                add_path_checked(q_raw)
                 return
             q = q_raw
             reqs.append({**x, "req_id": str(x.get("req_id") or f"TREQ-{idx:03d}"), "title": str(x.get("title") or ""), "quote": q, "source_quote": str(x.get("source_quote") or q), "requirement_level": str(x.get("requirement_level") or x.get("level") or "normal"), "requirement_domain": str(x.get("requirement_domain") or x.get("domain") or "technical"), "clause_label": str(x.get("clause_label") or "")})
@@ -594,16 +734,19 @@ def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any) -> tuple[bool, li
     def add_basis_dict(x: dict[str, Any], idx: int) -> None:
         meta = {"chapter": str(x.get("chapter") or ""), "location": str(x.get("location") or "")}
         path_seen = False
-        path_field = x.get("path")
-        if isinstance(path_field, str) and path_field.strip():
-            add_path_docs(path_field)
-            path_seen = True
+        text_seen = False
+        # Dictionary `path` field strictly reads from filesystem and is never treated as prose.
+        if "path" in x:
+            path_field = x.get("path")
+            if isinstance(path_field, str) and path_field.strip():
+                add_path_checked(path_field)
+                path_seen = True
         quote_fields = [k for k in ("quote", "source_quote") if isinstance(x.get(k), str) and x[k].strip()]
         nonpath_quotes: list[str] = []
         for key in quote_fields:
             val = str(x[key])
             if _looks_like_doc_path(val):
-                add_path_docs(val)
+                add_path_checked(val)
                 path_seen = True
             else:
                 nonpath_quotes.append(val)
@@ -611,23 +754,25 @@ def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any) -> tuple[bool, li
             val = x.get(key)
             if isinstance(val, str) and val.strip():
                 if _looks_like_doc_path(val):
-                    add_path_docs(val)
+                    add_path_checked(val)
                     path_seen = True
                 elif _substantive(val):
                     add_basis_string(val, idx, meta)
+                    text_seen = True
         if nonpath_quotes:
             req_obj = dict(x)
+            req_obj.pop("path", None)
             for key in ("quote", "source_quote"):
                 if isinstance(req_obj.get(key), str) and _looks_like_doc_path(str(req_obj[key])):
                     req_obj.pop(key, None)
             if not req_obj.get("quote") and not req_obj.get("source_quote"):
                 req_obj["quote"] = nonpath_quotes[0]
             add_req(req_obj, len(reqs) + 1)
-        elif not quote_fields and not path_seen:
+        elif not quote_fields and not path_seen and not text_seen:
             title = x.get("title")
             if isinstance(title, str) and title.strip():
                 if _looks_like_doc_path(title):
-                    add_path_docs(title)
+                    add_path_checked(title)
                 elif _substantive(title):
                     add_req(x, len(reqs) + 1)
 
@@ -648,17 +793,7 @@ def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any) -> tuple[bool, li
         if isinstance(tb.get("requirements"), list):
             for i, x in enumerate(tb["requirements"], 1):
                 add_req(x, i)
-        for key in ("path", "text", "content"):
-            val = tb.get(key)
-            if isinstance(val, str) and val.strip():
-                add_basis_string(val, 1, {"chapter": str(tb.get("chapter") or ""), "location": str(tb.get("location") or "")})
-        for key in ("quote", "source_quote"):
-            val = tb.get(key)
-            if isinstance(val, str) and val.strip():
-                if _looks_like_doc_path(val):
-                    add_path_docs(val)
-                else:
-                    add_req({**tb, "quote": val}, len(reqs) + 1)
+        add_basis_dict(tb, 1)
     for key in ("tender_docx", "tender_file", "tender_path"):
         raw = spec.get(key)
         if isinstance(raw, str) and raw.strip():
@@ -761,11 +896,11 @@ def _visual(raw: Any, image_count: int, declared: dict[str, Any] | None = None) 
         if any(positive_unchecked(base.get(key)) for key in unchecked_keys):
             explicit_unverified = True
     else:
-        raise InvalidInputError("visual_coverage 格式非法", field="visual_coverage")
+        raise _input_error("visual_coverage 格式非法", field="visual_coverage")
     try:
         total_i, checked_i = max(0, int(total)), max(0, int(checked))
     except (TypeError, ValueError) as exc:
-        raise InvalidInputError("visual_coverage 计数必须为整数", field="visual_coverage") from exc
+        raise _input_error("visual_coverage 计数必须为整数", field="visual_coverage") from exc
     effective_total = max(image_count, total_i)
     total_ok = total_i >= image_count
     counts_ok = effective_total == 0 or (total_ok and checked_i >= effective_total)
@@ -867,34 +1002,114 @@ def _parse_bid_ref(raw: Any, row_ids: set[str]) -> tuple[str, str, str]:
     return "", "", text
 
 
+def _chapter_matches(chapter: str, hint: str) -> bool:
+    """Boundary-safe chapter match: numeric prefix 3.2 matches 3.2 HIS, never 3.20 PACS."""
+    c_ch, c_hint = _compact(chapter), _compact(hint)
+    if not c_ch or not c_hint:
+        return False
+    if c_ch == c_hint:
+        return True
+    m_ch = re.match(r"^(\d+(?:\.\d+)*)", c_ch)
+    m_hint = re.match(r"^(\d+(?:\.\d+)*)", c_hint)
+    if m_ch or m_hint:
+        if not (m_ch and m_hint):
+            return False
+        na, nb = m_ch.group(1), m_hint.group(1)
+        return na == nb or na.startswith(nb + ".") or nb.startswith(na + ".")
+    return c_hint in c_ch or c_ch in c_hint
+
+
+def _loc_match(hint: str, target_loc: str) -> bool:
+    """Exact or non-alphanumeric boundary match: 段落1 matches 段落1, never 段落10."""
+    ca, cb = _compact(hint), _compact(target_loc)
+    if not ca or not cb:
+        return False
+    if ca == cb:
+        return True
+    if cb.startswith(ca):
+        nxt = cb[len(ca):len(ca) + 1]
+        return bool(nxt) and not nxt.isalnum() and not ("\u4e00" <= nxt <= "\u9fff")
+    return False
+
+
+def _loc_matches_target(target: dict[str, Any], loc_hint: str) -> bool:
+    hint = str(loc_hint or "").strip()
+    if not hint:
+        return True
+    if hint == str(target.get("id") or ""):
+        return True
+    if _loc_match(hint, str(target.get("location") or "")):
+        return True
+    mp = re.fullmatch(r"第\s*(\d+)\s*页", hint)
+    if mp and target.get("page") is not None:
+        try:
+            return int(target.get("page")) == int(mp.group(1))
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def _resolve_bid_target(raw: dict[str, Any], rows: list[dict[str, Any]], idx: int) -> dict[str, Any]:
     row_ids = {r["id"] for r in rows}
-    rid, ref_ch, ref_loc = _parse_bid_ref(raw.get("bid_ref"), row_ids)
+    bid_ref_raw = raw.get("bid_ref")
+    rid, ref_ch, ref_loc = _parse_bid_ref(bid_ref_raw, row_ids)
     raw_ch = str(raw.get("chapter") or "").strip()
     raw_loc = str(raw.get("location") or "").strip()
-    chapter_hint = raw_ch or ref_ch
-    location_hint = raw_loc or ref_loc
+
+    explicit_ids: list[str] = []
+    id_sources = [bid_ref_raw, raw] if isinstance(bid_ref_raw, dict) else [raw]
+    for src in id_sources:
+        for k in ("target_id", "block_id"):
+            v = str(src.get(k) or "").strip()
+            if v and v not in explicit_ids:
+                explicit_ids.append(v)
+    if isinstance(bid_ref_raw, str):
+        for tok in re.split(r"[\s/｜|,，;；]+", bid_ref_raw.strip()):
+            if tok and (tok in row_ids or re.fullmatch(r"B\d{3,}", tok)) and tok not in explicit_ids:
+                explicit_ids.append(tok)
+
+    unknown_ids = [
+        t for t in explicit_ids
+        if t not in row_ids and (re.fullmatch(r"B\d{3,}", t) or raw.get("target_id") == t or raw.get("block_id") == t or isinstance(bid_ref_raw, dict) and (bid_ref_raw.get("target_id") == t or bid_ref_raw.get("block_id") == t))
+    ]
+    if unknown_ids:
+        raise _input_error(f"findings[{idx}] 指定的块编号不存在：{', '.join(unknown_ids[:5])}", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "target_id_unknown", "unknown_ids": unknown_ids[:5]})
+
     target = next((r for r in rows if rid and r["id"] == rid), None)
+    known_explicit = [t for t in explicit_ids if t in row_ids]
+    if target is None and known_explicit:
+        id_cands = [r for r in rows if r["id"] in known_explicit]
+        if len({r["id"] for r in id_cands}) == 1:
+            target = id_cands[0]
+    location_hint = raw_loc or ref_loc
+    chapter_hint = raw_ch or ref_ch
     if target is None and location_hint:
-        cands = [r for r in rows if _compact(r["location"]) == _compact(location_hint) or _compact(location_hint) in _compact(r["location"])]
+        cands = [r for r in rows if _loc_matches_target(r, location_hint)]
         if chapter_hint:
-            ch_cands = [r for r in cands if _row_compact_match(r["chapter"], chapter_hint)]
+            ch_cands = [r for r in cands if _chapter_matches(r["chapter"], chapter_hint)]
             if ch_cands:
                 cands = ch_cands
         if len(cands) == 1:
             target = cands[0]
         elif len(cands) > 1:
-            raise InvalidInputError(f"findings[{idx}] bid_ref 指向多个声明块，须用具体 target id 精确定位", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "bid_ref_ambiguous", "bid_ref": location_hint})
+            raise _input_error(f"findings[{idx}] bid_ref 指向多个声明块，须用具体 target id 精确定位", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "bid_ref_ambiguous", "bid_ref": location_hint})
     if target is None and chapter_hint and not location_hint:
-        cands = [r for r in rows if _row_compact_match(r["chapter"], chapter_hint)]
+        cands = [r for r in rows if _chapter_matches(r["chapter"], chapter_hint)]
         if len(cands) == 1:
             target = cands[0]
         elif len(cands) > 1:
-            raise InvalidInputError(f"findings[{idx}] bid_ref 仅给章节无法绑定具体声明块/单元格/页", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "bid_ref_needs_block", "chapter": chapter_hint})
+            raise _input_error(f"findings[{idx}] bid_ref 仅给章节无法绑定具体声明块/单元格/页", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "bid_ref_needs_block", "chapter": chapter_hint})
     if target is None:
-        raise InvalidInputError(f"findings[{idx}] bid_ref 无法绑定到本包具体声明块/单元格/页", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "bid_ref_unresolved", "bid_ref": str(raw.get("bid_ref") or "")[:120]})
-    if chapter_hint and not _row_compact_match(target["chapter"], chapter_hint):
-        raise InvalidInputError(f"findings[{idx}] bid_ref 章节与所引声明块不一致（禁止跨章错引）", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "bid_ref_chapter_mismatch", "expected_chapter": target["chapter"], "cited_chapter": chapter_hint})
+        raise _input_error(f"findings[{idx}] bid_ref 无法绑定到本包具体声明块/单元格/页", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "bid_ref_unresolved", "bid_ref": str(bid_ref_raw or "")[:120]})
+    conflict_ids = [e for e in known_explicit if e != target["id"]]
+    if conflict_ids:
+        raise _input_error(f"findings[{idx}] bid_ref 给出的块编号与所解析声明块不一致", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "target_id_conflict", "target_id": target["id"], "explicit_ids": known_explicit[:5]})
+    for ch_hint in (raw_ch, ref_ch):
+        if ch_hint and not _chapter_matches(target["chapter"], ch_hint):
+            raise _input_error(f"findings[{idx}] bid_ref 章节与所引声明块不一致（禁止跨章错引）", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "bid_ref_chapter_mismatch", "expected_chapter": target["chapter"], "cited_chapter": ch_hint})
+    for loc_hint in (raw_loc, ref_loc):
+        if loc_hint and not _loc_matches_target(target, loc_hint):
+            raise _input_error(f"findings[{idx}] 显式段落/位置与所引声明块不一致", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "bid_ref_location_mismatch", "expected_location": target["location"], "cited_location": loc_hint, "target_id": target["id"]})
     return target
 
 
@@ -906,13 +1121,19 @@ def _normalize_finding(raw: Any, rows: list[dict[str, Any]], tender_text: str, h
     severity = _SEV.get(sev_raw.casefold()) or _SEV.get(sev_raw)
     _need(severity is None, f"findings[{idx}] severity 非法: {sev_raw}", field="findings")
     bid_ref_raw = raw.get("bid_ref") if raw.get("bid_ref") is not None else (raw.get("location") if raw.get("location") is not None else raw.get("bid_location"))
+    if bid_ref_raw is None and (raw.get("target_id") or raw.get("block_id")):
+        bid_ref_raw = {"target_id": raw.get("target_id") or raw.get("block_id")}
     _need(bid_ref_raw is None or (isinstance(bid_ref_raw, str) and not bid_ref_raw.strip()) or (isinstance(bid_ref_raw, dict) and not _ref_text(bid_ref_raw)), f"findings[{idx}] 缺少 bid_ref 原文定位", field="findings")
     quotes = _finding_quotes(raw)
+    tender_quotes = _tender_finding_quotes(raw)
     _need(not quotes, f"findings[{idx}] 缺少 quotes 原文引文", code="REVIEW_QUOTE_REQUIRED", field="findings")
-    target = _resolve_bid_target(raw, rows, idx)
+    target = _resolve_bid_target({**raw, "bid_ref": bid_ref_raw}, rows, idx)
     norm_target = _compact(target["text"])
     norm_bid_all = _compact("\n".join(r["text"] for r in rows))
     norm_tender = _compact(tender_text)
+    if tender_quotes and norm_tender:
+        bad_tq = [tq[:60] for tq in tender_quotes if len(_compact(tq)) < 2 or _compact(tq) not in norm_tender]
+        _need(bool(bad_tq), f"findings[{idx}] 招标依据引文未在所给招标原文中找到", code="REVIEW_QUOTE_UNVERIFIED", field="findings", details={"reason": "tender_quote_not_found", "missing_tender_quotes": bad_tq[:5]})
     matched_bid = False
     missing: list[str] = []
     mismatched: list[str] = []
@@ -945,14 +1166,14 @@ def _normalize_finding(raw: Any, rows: list[dict[str, Any]], tender_text: str, h
         try:
             conf = float(conf_raw)
         except (TypeError, ValueError) as exc:
-            raise InvalidInputError(f"findings[{idx}] confidence 必须为数字", field="findings") from exc
+            raise _input_error(f"findings[{idx}] confidence 必须为数字", field="findings") from exc
         if 1.0 < conf <= 100.0:
             conf = conf / 100.0
     _need(conf < 0.0 or conf > 1.0, f"findings[{idx}] confidence 须在 0..1", field="findings")
     fid = str(raw.get("finding_id") or raw.get("id") or "").strip() or ("F-" + digest([rule, chapter, location, quotes[0]])[:12].upper())
     quote = next((q for q in quotes if _compact(q) in norm_target), quotes[0])
     is_disq = bool(raw.get("is_disqualifier")) or severity == "critical" or "DISQUAL" in rule.upper() or "否决" in issue or "废标" in issue
-    return {"finding_id": fid, "id": fid, "rule": rule, "severity": severity, "tender_ref": tender_ref, "bid_ref": bid_ref, "target_id": target["id"], "quotes": quotes, "issue": issue, "fix": fix, "confidence": round(conf, 4), "chapter": chapter, "location": location, "source": location, "quote": quote, "evidence": quote, "is_disqualifier": is_disq, "evidence_fact_unchanged": True}
+    return {"finding_id": fid, "id": fid, "rule": rule, "severity": severity, "tender_ref": tender_ref, "tender_quote": tender_quotes[0] if tender_quotes else "", "bid_ref": bid_ref, "target_id": target["id"], "quotes": quotes, "issue": issue, "fix": fix, "confidence": round(conf, 4), "chapter": chapter, "location": location, "source": location, "quote": quote, "evidence": quote, "is_disqualifier": is_disq, "evidence_fact_unchanged": True}
 
 def _prep(kind: str, fn: str, data: bytes, parts_count: Any, units_per_part: Any, conn: Any, scope: Any, extra_kw: dict[str, Any]):
     spec = _spec(fn, data)
@@ -983,9 +1204,25 @@ def _prep(kind: str, fn: str, data: bytes, parts_count: Any, units_per_part: Any
     if kind == "review.recheck":
         _need(not prev_items, "上轮缺陷清单为空，无法复审", field="prev_findings")
     includes, vendors, only_disq, max_rounds, declared = _scope_spec(spec)
-    has_tender, reqs, docs, tender_path, tender_sha = _tender_basis(spec, conn, scope)
+    basis_warnings: list[dict[str, Any]] = []
+    has_tender, reqs, docs, tender_path, tender_sha = _tender_basis(spec, conn, scope, _warnings=basis_warnings)
     kept, _skipped = _scope_blocks(parsed, includes, vendors)
     _need(not kept, "声明范围内没有可审正文块", code="EMPTY_REVIEW_SCOPE", field="scope")
+    max_chars_budget = max(1, int(spec.get("max_chars_per_part") or _REVIEW_MAX_CHARS))
+    budget_warnings: list[dict[str, Any]] = []
+    for bi, blk in enumerate(kept, 1):
+        n_chars = len(str(blk.get("text") or ""))
+        if n_chars > max_chars_budget:
+            loc_lbl = str(blk.get("location") or f"第{bi}块")
+            budget_warnings.append({
+                "code": "REVIEW_BLOCK_OVER_BUDGET",
+                "severity": "warning",
+                "target_id": f"block-{bi}",
+                "evidence": f"{loc_lbl}: {n_chars} chars > {max_chars_budget}",
+                "auto_fixable": False,
+                "user_message": f"标书中的「{loc_lbl}」这一段有 {n_chars} 字，超过单片建议的 {max_chars_budget} 字预算；为保留原文完整，系统没有截断或硬拆这一段，已原样保留并继续分片生成审查任务，不会中断本次审查。建议审查后重点人工核对该长段，或后续把原文拆成小节再复审。",
+            })
+    soft_warnings = [*basis_warnings, *budget_warnings]
     image_count_total = int(parsed.get("image_count") or 0)
     visual_decl = dict(spec.get("visual_coverage") or {}) if isinstance(spec.get("visual_coverage"), dict) else {}
     for key in ("visual_verified", "images_checked", "images_total", "visual_status", "image_status", "unchecked_images", "images_unchecked", "unviewed_images", "unverified_images", "pending_images", "missing_images"):
@@ -1086,7 +1323,7 @@ def _prep(kind: str, fn: str, data: bytes, parts_count: Any, units_per_part: Any
             "visual_coverage": part_visual, "bid_meta": bid_meta, "visual_assets": part_assets,
             "visual_assets_dir": visual_dir, "visual_assets_status": asset_status, "visual_assets_note": asset_note,
             "forensic": forensic, "review_part": part_meta, "writer_session": writer,
-            "max_rounds": max_rounds, "declared_scope": declared, "review_kind": kind,
+            "max_rounds": max_rounds, "declared_scope": declared, "review_kind": kind, "warnings": soft_warnings,
         })
     all_target_ids = [t["id"] for e in entries for t in e["targets"]]
     snapshot = {
@@ -1111,8 +1348,11 @@ def _prep(kind: str, fn: str, data: bytes, parts_count: Any, units_per_part: Any
             "whole_book_pass_allowed": False, "compliance_claim_allowed": False,
             "part_count": len(entries), "visual_asset_count": len(assets),
             "visual_assets_status": asset_status, "visual_assets_dir": visual_dir,
+            **({"warnings": soft_warnings, "user_message": soft_warnings[0]["user_message"]} if soft_warnings else {}),
         },
     }
+    if soft_warnings:
+        info["plan_extra"]["warnings"] = soft_warnings
     return [[e] for e in entries], info
 
 def _pkt(domain: WorkDomain, run_id: str, scope: Any, part_id: str, base_rev: int, ref: dict[str, Any], chunk: list[dict[str, Any]], info: dict[str, Any]) -> dict[str, Any]:
@@ -1127,6 +1367,7 @@ def _pkt(domain: WorkDomain, run_id: str, scope: Any, part_id: str, base_rev: in
         "visual_assets": e.get("visual_assets") or [], "image_manifest": e.get("visual_assets") or [],
         "visual_assets_dir": e.get("visual_assets_dir"), "visual_assets_status": e.get("visual_assets_status"),
         "visual_assets_note": e.get("visual_assets_note") or "", "forensic": e.get("forensic") or {},
+        "warnings": e.get("warnings") or [],
         "review_part": e.get("review_part") or {"part_index": 1, "part_total": 1, "chapters": [], "target_ids": [t["id"] for t in e["targets"]]},
         "image_audit": {
             "embedded_image_count": int(e["bid_meta"]["image_count"]),
@@ -1184,7 +1425,7 @@ def _parse_decisions(raw: Any) -> list[dict[str, Any]]:
             elif isinstance(v, dict):
                 add(k, v.get("disposition") or v.get("state") or v.get("status") or v.get("decision"), v.get("reason") or v.get("note"))
     else:
-        raise InvalidInputError("dispositions/human_decisions 必须为数组或对象", field="dispositions")
+        raise _input_error("dispositions/human_decisions 必须为数组或对象", field="dispositions")
     return out
 
 
@@ -1200,6 +1441,25 @@ def _augment_unreviewed(disp: dict[str, Any], items: list[str]) -> None:
     disp["counts"] = {s: len(disp.get(s) or []) for s in SIX_STATES}
     disp["summary"] = disp["counts"]
     disp["total"] = len(disp.get("items") or [])
+
+
+_ANOM_USER_MESSAGES = {
+    "PENDING_INDEPENDENT_REVIEW": "当前结果还不能确认是由独立的新会话或子代理完成的，可能受撰写思路影响，因此只作参考、不能当作独立盲审结论放行；建议新开一个干净对话或独立子代理重新审一遍。",
+    "MISSING_VISUAL_CHECK": "标书中的图片还没有全部查看完，图片里的签章、截图参数或盖章位置可能漏检，本次不能判为整本合格；请对照只读导出的页图逐张核对后再更新核验结果。",
+    "NO_TENDER_BASIS": "本次没有读到可用的招标原文依据，只能检查标书自身的前后矛盾，不能判断是否符合招标要求；如需核对招标符合性，请补充可读取的招标文件或粘贴招标条款后重新审查。",
+    "PARTIAL_REVIEW_SCOPE": "这次只审查了部分章节或指定范围，没有覆盖整本标书，不能据此宣称整本合格；如需整本结论，请按全部范围把剩余部分也审完。",
+    "REVIEW_FINDINGS_OPEN": "本次审查检出了尚待处理的问题，整本暂时不能判为合格；请按每条问题给出的修改建议修订标书或补充证明，再发起复审确认是否已解决。",
+    "RECHECK_OPEN_ITEMS": "复审后仍有问题处于待补、新增、未审或已接受风险等未闭环状态，本次不能判为整本通过；请逐条处理这些问题或确认人工处置决定后再复审。",
+}
+
+
+def _review_anom(code: str, msg: str) -> dict[str, Any]:
+    um = _ANOM_USER_MESSAGES.get(code)
+    if um is None:
+        um = f"{msg}。该提示不影响查看已有结果，但会影响整本合格结论；请核对未审范围或问题清单后按提示处理。"
+    elif code in {"MISSING_VISUAL_CHECK", "RECHECK_OPEN_ITEMS", "REVIEW_FINDINGS_OPEN"} and re.search(r"\d", msg):
+        um = f"{um}（本次相关数量：{'、'.join(re.findall(r'\d+', msg)[:3])}）"
+    return {"code": code, "severity": "warning", "target_id": "review", "evidence": msg, "auto_fixable": False, "user_message": um}
 
 
 def _is_visual_warning(text: str) -> bool:
@@ -1255,7 +1515,7 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
     elif isinstance(raw_unv, list):
         unv_host = [str(x.get("label") or x.get("reason") or x.get("title") or json_dump(x)) if isinstance(x, dict) else str(x) for x in raw_unv if str(x).strip()]
     else:
-        raise InvalidInputError("unverified_scope 必须为数组", field="unverified_scope")
+        raise _input_error("unverified_scope 必须为数组", field="unverified_scope")
     image_count = int((pkt.get("bid_meta") or {}).get("image_count") or 0)
     visual_keys = ("visual_verified", "verified", "images_checked", "checked", "images_total", "total", "status", "visual_status", "image_status", "unchecked_images", "images_unchecked", "unviewed_images", "unverified_images", "pending_images", "missing_images", "unchecked_count", "unverified_count", "unchecked", "unviewed")
     raw_visual = result.get("visual_coverage")
@@ -1358,7 +1618,7 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
         reasons.append("存在未审或待核范围，不得宣称整本合格")
     anomalies: list[dict[str, Any]] = []
     def add_anom(code: str, msg: str) -> None:
-        anomalies.append({"code": code, "severity": "warning", "target_id": "review", "evidence": msg, "auto_fixable": False})
+        anomalies.append(_review_anom(code, msg))
     if not indep["independence_verified"]:
         add_anom("PENDING_INDEPENDENT_REVIEW", str(indep["independence_note"]))
     if not visual_ok:
@@ -1418,6 +1678,8 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
         add_anom("REVIEW_FINDINGS_OPEN", f"检出 {len(findings)} 条缺陷待闭环")
     whole_ok = not reasons
     extra.update({"whole_book_pass_allowed": whole_ok, "compliance_claim_allowed": whole_ok, "claim_reasons": reasons, "quality_gate": "pass" if whole_ok else "warn", "anomalies": anomalies})
+    if anomalies:
+        extra["user_message"] = anomalies[0]["user_message"]
     return [{"unit_id": "review", "checked_count": len(checked_ids), "finding_count": len(findings)}], [], [], extra
 
 
@@ -1527,7 +1789,7 @@ def _aggregate_review_drs(kind: str, drs: list[dict[str, Any]]) -> dict[str, Any
     def add_anom(code: str, msg: str) -> None:
         if code not in codes:
             codes.add(code)
-            anomalies.append({"code": code, "severity": "warning", "target_id": "review", "evidence": msg, "auto_fixable": False})
+            anomalies.append(_review_anom(code, msg))
 
     if not indep_ok:
         add_anom("PENDING_INDEPENDENT_REVIEW", str(indep.get("independence_note") or "待独立复核"))
@@ -1539,7 +1801,12 @@ def _aggregate_review_drs(kind: str, drs: list[dict[str, Any]]) -> dict[str, Any
         add_anom("PARTIAL_REVIEW_SCOPE", "仅局部审查，不得宣称整本合格")
     if kind != "review.recheck" and findings:
         add_anom("REVIEW_FINDINGS_OPEN", f"检出 {len(findings)} 条缺陷待闭环")
+    for a in anomalies:
+        if isinstance(a, dict) and not a.get("user_message"):
+            a["user_message"] = _review_anom(str(a.get("code") or ""), str(a.get("evidence") or ""))["user_message"]
     out["anomalies"] = anomalies
+    if anomalies:
+        out["user_message"] = str(anomalies[0].get("user_message") or "")
     out["review_part_count"] = len(drs)
     out["review_parts"] = [{"part_index": i + 1, "finding_count": dr.get("finding_count"), "checked_count": len(dr.get("checked_ids") or []), "visual_verified": dr.get("visual_verified"), "quality_gate": dr.get("quality_gate")} for i, dr in enumerate(drs)]
     return out
@@ -1555,9 +1822,9 @@ def _publish(kind: str, paths: Any, conn: Any, scope: Any, actor: Any, m: dict[s
             try:
                 cur = _sha(Path(str(raw_path)).read_bytes())
             except OSError as exc:
-                raise StaleRevisionError(f"{msg}（文件不可读）", details={"reason": "stale_review_input", "path_key": path_key}) from exc
+                raise StaleRevisionError(f"{msg}（文件不可读）", details={"reason": "stale_review_input", "path_key": path_key, "user_message": _error_user_message(msg, details={"reason": "stale_review_input"})}) from exc
             if cur != snap.get(sha_key):
-                raise StaleRevisionError(msg, details={"reason": "stale_review_input", "path_key": path_key})
+                raise StaleRevisionError(msg, details={"reason": "stale_review_input", "path_key": path_key, "user_message": _error_user_message(msg, details={"reason": "stale_review_input"})})
     row = conn.execute("SELECT baseline_revision FROM lot_workbench_state WHERE project_id=? AND lot_id=?", (scope.project_id, scope.lot_id)).fetchone()
     base = int(row[0]) if row is not None else 0
     if dry_run:

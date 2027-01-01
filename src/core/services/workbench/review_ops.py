@@ -62,9 +62,23 @@ def review_warning_flags(report: Mapping[str, Any]) -> dict[str, Any]:
     return {"unverified_embedded_images": count, "tender_star_warnings_open": star_open}
 
 
+def _ops_user_message(msg: str, field: str) -> str:
+    if "json" in field.casefold() or "JSON" in msg or "contracts_json" in msg:
+        return "读取的清单或参数不是可识别的格式，本次未处理；请检查文件是否为有效的 JSON 文件、内容是否完整后重试。"
+    if ".docx" in msg or "ZIP" in msg or "XML" in msg or "docx" in field.casefold() or "word/document.xml" in msg:
+        return "提供的 Word 文件已损坏、不是有效的 .docx 文件或内部结构不完整，本次无法读取内容；请用 Word 重新另存为标准 .docx 文件后再上传。"
+    if "diff" in field.casefold() or "diff" in msg:
+        return "两份文件的对比未能完成（输入文件无法读取或格式不符）；请确认两份 Word 文件均可正常打开且路径正确后重试。"
+    return "文件路径不正确、文件不存在或格式不符合要求，本次未处理；请检查路径是否正确、文件是否存在且格式符合要求后重试。"
+
+
+def _ops_err(msg: str, field: str) -> InvalidInputError:
+    return InvalidInputError(msg, field=field, details={"user_message": _ops_user_message(msg, field)})
+
+
 def _req(cond: object, msg: str, field: str) -> None:
     if not cond:
-        raise InvalidInputError(msg, field=field)
+        raise _ops_err(msg, field)
 
 def _check_path(raw: str | Path, field: str, suffix: str) -> Path:
     text = str(raw).strip()
@@ -74,7 +88,7 @@ def _check_path(raw: str | Path, field: str, suffix: str) -> Path:
     try:
         return p.resolve(strict=True)
     except OSError as exc:
-        raise InvalidInputError(f"{field} 无法解析路径: {exc}", field=field) from exc
+        raise _ops_err(f"{field} 无法解析路径: {exc}", field=field) from exc
 
 def _load_json(raw: Any, field: str) -> Any:
     if not isinstance(raw, (str, Path)):
@@ -82,7 +96,7 @@ def _load_json(raw: Any, field: str) -> Any:
     try:
         return json.loads(_check_path(raw, field, ".json").read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise InvalidInputError(f"{field} 不是合法 UTF-8 JSON：{exc}", field=field) from exc
+        raise _ops_err(f"{field} 不是合法 UTF-8 JSON：{exc}", field=field) from exc
 
 def _compact(text: Any) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or ""))).casefold()
@@ -105,9 +119,16 @@ def _heading_level(text: str, style: str, outline: str) -> int | None:
     t = text.strip()
     if not t or len(t) > 48 or t in {"目录", "目 录"} or "toc" in style.casefold() or re.search(r"(?:\.{3,}|…{2,})", t):
         return None
-    hm, pats = re.match(r"^(?:heading|标题)\s*([1-9])$", style, re.I), [(r"^第[一二三四五六七八九十百\d]+章(?:\s+\S.*|[：:]\s*\S.*)?$", 1), (r"^第[一二三四五六七八九十百\d]+节(?:\s+\S.*|[：:]\s*\S.*)?$", 2), (r"^([一二三四五六七八九十]+|\d{1,2})[、.]\s*[^，。；;]{1,30}$", 1)]
-    m4 = re.match(r"^\d+\.\d+(?:\.\d+)?\s+\S.{0,30}$", t)
-    return int(hm.group(1)) if hm else (min(9, int(outline) + 1) if outline.isdigit() else next((lv for pat, lv in pats if re.match(pat, t)), min(4, len(t.split()[0].split("."))) if (m4 and not t.endswith("。")) else None))
+    hm = re.match(r"^(?:heading|标题)\s*([1-9])$", style, re.I)
+    if hm:
+        return int(hm.group(1))
+    if outline.isdigit():
+        return min(9, int(outline) + 1)
+    m4 = re.match(r"^(\d+(?:\.\d+)+)\s+\S.{0,38}$", t)
+    if m4 and not t.endswith("。"):
+        return min(4, len(m4.group(1).split(".")))
+    pats = [(r"^第[一二三四五六七八九十百\d]+章(?:\s+\S.*|[：:]\s*\S.*)?$", 1), (r"^第[一二三四五六七八九十百\d]+节(?:\s+\S.*|[：:]\s*\S.*)?$", 2), (r"^([一二三四五六七八九十]+|\d{1,2})[、.](?!\d)\s*[^，。；;]{1,30}$", 1)]
+    return next((lv for pat, lv in pats if re.match(pat, t)), None)
 
 def _iter_blocks(container: Any) -> Any:
     for child in container:
@@ -120,7 +141,7 @@ def _iter_blocks(container: Any) -> Any:
 def _parse_docx_bytes(data: bytes, label: str, field: str = "bid_docx") -> dict[str, Any]:
     """Parse DOCX bytes in true body order with comments/revisions/links/image counts."""
     if not zipfile.is_zipfile(io.BytesIO(data)):
-        raise InvalidInputError(f"{field} 不是合法的 .docx ZIP 文件：{label}", field)
+        raise _ops_err(f"{field} 不是合法的 .docx ZIP 文件：{label}", field)
     forensic = submission_forensics(data)
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -143,7 +164,7 @@ def _parse_docx_bytes(data: bytes, label: str, field: str = "bid_docx") -> dict[
                 for c in SafeET.fromstring(zf.read("word/comments.xml")).iter(f"{_W}comment")
             } if "word/comments.xml" in names else set()
     except (zipfile.BadZipFile, ET.ParseError, DefusedXmlException, OSError, ValueError) as exc:
-        raise InvalidInputError(f"{field} 文档 XML 损坏无法解析：{exc}", field=field) from exc
+        raise _ops_err(f"{field} 文档 XML 损坏无法解析：{exc}", field=field) from exc
     assert body is not None
     blocks, tables, all_ch, stack = [], [], [], {}
     cur_ch, rev_set = "未分章", {_W + t for t in ("ins", "del", "moveFrom", "moveTo")}
@@ -312,7 +333,7 @@ def _audit_contracts(raw: Any, vendors: Sequence[str], default_subject: str) -> 
     elif isinstance(raw, list):
         items, expected = raw, default_subject
     else:
-        raise InvalidInputError("contracts_json 必须是合同数组或含 contracts 的对象", field="contracts_json")
+        raise _ops_err("contracts_json 必须是合同数组或含 contracts 的对象", "contracts_json")
     assert isinstance(items, list)
     all_norm = [_qualify(i, it, expected, min_d, max_d) for i, it in enumerate(items)]
     norm = [c for c in all_norm if not any(_compact(v) in _compact(f"{c['party']} {c['subject_matter']}") for v in vendors if _compact(v))]
@@ -402,7 +423,19 @@ def scoped_audit(bid_docx: str | Path, *, commercial_docx: str | Path | None = N
     exc_ch, notes = [ch for ch in bid["all_chapters"] if ch not in inc_ch], ((only_disqualifiers, "非废标项检查（--only-disqualifiers 仅查废标红线项）"), (not has_tender_basis, "招标要求符合性（--no-tender-basis：只有成稿无招标依据，仅查稿件自身问题）"), (bid["image_count"] > 0, "内嵌图片视觉核验（0-LLM 未看图）"))
     unreviewed = list(vendors) + exc_ch + [i for i in includes if not any(_compact(i) in _compact(ch) or _compact(ch) in _compact(i) for ch in bid["all_chapters"])] + [msg for cond, msg in notes if cond]
     sb ={"included_chapters":inc_ch ,"excluded_chapters":exc_ch ,"excluded_vendors":vendors ,"only_disqualifiers":bool (only_disqualifiers ),"unreviewed_scope":unreviewed ,"whole_book_pass_allowed":False ,"has_tender_basis":bool (has_tender_basis ),"tender_basis_available":bool (has_tender_basis ),"unreviewed_details":skipped ,"statement":"本次仅为限定范围 0-LLM 定向复审；未审范围明确列示，绝不据此宣称整本合格或符合招标要求。"}
-    anomalies = [{"code": f["rule"], "severity": "blocking" if f["is_disqualifier"] else "warning", "evidence": f"{f['title']} @ {f['location']}", "auto_fixable": False} for f in findings]
+    anomalies = [
+        {
+            "code": f["rule"],
+            "severity": "blocking" if f["is_disqualifier"] else "warning",
+            "evidence": f"{f['title']} @ {f['location']}",
+            "auto_fixable": False,
+            "user_message": (
+                f"{f['title']}（位于 {f['chapter']} {f['location']}）。"
+                f"{f.get('impact') or '可能影响交标合规性'}；建议：{f.get('fix') or '请人工核对原文并修订'}。"
+            ),
+        }
+        for f in findings
+    ]
     disp = _dispositions(findings, prev_findings, vendors, includes, bool(only_disqualifiers), present + (["contracts"] if contracts_json is not None else []))
     if decision_ledger_out is not None:
         disp["decision_ledger_path"] = str(save_decision_ledger(decision_ledger_out, disp))
@@ -427,13 +460,13 @@ def diff_docx(old_docx: str | Path, new_docx: str | Path) -> dict[str, Any]:
                 _req("word/document.xml" in zf.namelist(), f"{fld} 缺少 word/document.xml", fld)
                 SafeET.fromstring(zf.read("word/document.xml"))
         except (zipfile.BadZipFile, ET.ParseError, DefusedXmlException, OSError) as exc:
-            raise InvalidInputError(f"{fld} docx 结构损坏：{exc}", field=fld) from exc
+            raise _ops_err(f"{fld} docx 结构损坏：{exc}", fld) from exc
     parsed: dict[str, Any] = {}
     for p, fld in ((old_p, "old"), (new_p, "new")):
         try:
             parsed[fld] = DocumentHub().parse_document(p.read_bytes(), filename=p.name, source_doc_id=p.stem)
         except Exception as exc:
-            raise InvalidInputError(f"{fld} 输入 docx 无法解析：{exc}", field=fld) from exc
+            raise _ops_err(f"{fld} 输入 docx 无法解析：{exc}", fld) from exc
     c_old, c_new = parsed["old"], parsed["new"]
     def shim(canon: Any) -> _DiffInput:
         sblocks = [SimpleNamespace(kind="table", text="", headers=list(getattr(b, "headers", ()) or ()), rows=[list(r[2] if isinstance(r, tuple) and len(r) > 2 else r) for r in (getattr(b, "rows", ()) or ())], locator=str(getattr(b, "locator", "") or ""))
@@ -445,9 +478,9 @@ def diff_docx(old_docx: str | Path, new_docx: str | Path) -> dict[str, Any]:
     except InvalidInputError:
         raise
     except Exception as exc:
-        raise InvalidInputError(f"diff 对比失败：{exc}", field="diff") from exc
+        raise _ops_err(f"diff 对比失败：{exc}", "diff") from exc
     if not isinstance(base, Mapping):
-        raise InvalidInputError("diff 对比未返回结构化结果", field="diff")
+        raise _ops_err("diff 对比未返回结构化结果", "diff")
     base_ok = bool(base.get("ok", True))
     changes = base.get("changes") or []
     numeric_changes = [n for n in ({"clause_key": ch.get("clause_key"), "kind": "clause", "before_values": [m.group(0).strip() for m in _NUM_RE.finditer(str(ch.get("before") or ""))], "after_values": [m.group(0).strip() for m in _NUM_RE.finditer(str(ch.get("after") or ""))], "before": ch.get("before"), "after": ch.get("after")} for ch in changes if ch.get("kind") == "modified") if n["before_values"] != n["after_values"]]
