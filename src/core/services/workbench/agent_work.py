@@ -240,6 +240,8 @@ def _load_source(conn: Any, paths: ProjectPaths, scope: Scope, file: Path | None
     assert file is not None
     fp = file.expanduser()
     allowed = {".docx"} if kind == "tender.map" else ({".docx", ".xlsx"} if kind == "deviation.vendor_diff" else {".docx", ".docm", ".pdf", ".txt", ".md"})
+    if kind == "tender.extract":
+        allowed = {".docx", ".docm", ".pdf", ".txt", ".md", ".xlsx"}
     if kind in {"outline.plan", "draft.blocks", "draft.rewrite", "draft.rubric", "gaps.fuse", "review.blind", "review.recheck"}:
         allowed = {".json", ".docx", ".pdf", ".txt", ".md"}
     if fp.is_symlink() or not fp.is_file() or fp.suffix.lower() not in allowed:
@@ -351,7 +353,8 @@ def _chunk_budget(chunk: list[Any]) -> tuple[int, int]:
 
 def prepare_work(projects_root: Path, scope: Scope, actor: ActorContext, *, engine: str, kind: str | None = None, run: str | None = None, part: str | None = None,
                  file: Path | None = None, source_doc_id: str | None = None, parts_count: int | None = None, units_per_part: int | None = None,
-                 idempotency_key: str | None = None, dry_run: bool = False, supplement_run: str | None = None) -> dict[str, Any]:
+                 idempotency_key: str | None = None, dry_run: bool = False, supplement_run: str | None = None,
+                 merge_mode: str = "replace") -> dict[str, Any]:
     _ensure_domains()
     repo = WorkbenchRepository(projects_root)
     if run:
@@ -376,7 +379,10 @@ def prepare_work(projects_root: Path, scope: Scope, actor: ActorContext, *, engi
         with _readonly_scope(projects_root, scope, actor) as (paths, conn, _):
             fn, data, ref = _opt_source(domain, conn, paths, scope, file, source_doc_id, kind=kind)
             if domain.prepare_hook is not None:
-                chunks, info = domain.prepare_hook(fn, data, parts_count, units_per_part, conn, scope, {"supplement_run": supplement_run, "dry_run": True})
+                chunks, info = domain.prepare_hook(
+                    fn, data, parts_count, units_per_part, conn, scope,
+                    {"supplement_run": supplement_run, "dry_run": True, "merge_mode": merge_mode},
+                )
             else:
                 chunks, info = _split_units(_parse_units(fn, data), parts_count, units_per_part), {}
             pref = ref or {"source_doc_id": "<prepare 时分配>", "version": 1, "sha256": hashlib.sha256(data).hexdigest(), "origin_label": fn}
@@ -395,12 +401,13 @@ def prepare_work(projects_root: Path, scope: Scope, actor: ActorContext, *, engi
             return out
     with _rw_tx(repo, scope, actor) as (paths, conn, _):
         prep_req = {"kind": kind, "project": scope.project_id, "lot": scope.lot_id, "file": str(file.expanduser().resolve()) if file else None,
-                    "source_doc_id": source_doc_id, "parts": parts_count, "units_per_part": units_per_part, "supplement_run": supplement_run}
+                    "source_doc_id": source_doc_id, "parts": parts_count, "units_per_part": units_per_part,
+                    "supplement_run": supplement_run, "merge_mode": merge_mode}
         if idempotency_key and (replay := _check_idem(conn, scope, _CMD_PREPARE, idempotency_key, prep_req)):
             return {**replay, "ok": True, "dry_run": False}
         run_id = "R-" + uuid.uuid4().hex[:16].upper()
         fn, data, ref = _opt_source(domain, conn, paths, scope, file, source_doc_id, kind=kind)
-        extra_kw = {"supplement_run": supplement_run, "dry_run": False, "run_id": run_id}
+        extra_kw = {"supplement_run": supplement_run, "dry_run": False, "run_id": run_id, "merge_mode": merge_mode}
         if domain.prepare_hook is not None:
             chunks, info = domain.prepare_hook(fn, data, parts_count, units_per_part, conn, scope, extra_kw)
         else:

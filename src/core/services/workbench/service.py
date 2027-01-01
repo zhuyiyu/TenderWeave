@@ -149,7 +149,8 @@ class WorkbenchService(
     ) -> dict[str, Any]:
         from core.services.workbench.deviation.confirmation import require_deviation_write_confirmation
 
-        record = require_deviation_write_confirmation(self.repo, scope, actor, check_all=True)
+        # 局部确认范围只校验实际发生变更的匹配行，范围枚举交由 import_edited_xlsx 按 changed_req_ids 执行。
+        record = require_deviation_write_confirmation(self.repo, scope, actor, check_all=False)
         result = self.deviations.import_edited_xlsx(
             scope, actor, filename=filename, data=data, confirmation_id=str(record.get("confirmation_id") or "")
         )

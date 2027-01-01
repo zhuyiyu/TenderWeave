@@ -482,13 +482,39 @@ class _DeviationImportEditedMixin(_DeviationBase):
         from difflib import SequenceMatcher
         from openpyxl import load_workbook
 
+        from .sheet_structure import normalize_header_text
+
+        def cell_text(value: Any) -> str:
+            if value is None:
+                return ""
+            if isinstance(value, str):
+                return value
+            if isinstance(value, (list, tuple)):
+                return "".join(cell_text(getattr(part, "text", part)) for part in value)
+            if hasattr(value, "text") and not isinstance(value, (int, float, bool, bytes)):
+                return str(value.text or "")
+            if hasattr(value, "__iter__") and not isinstance(value, (bytes, bytearray)):
+                try:
+                    return "".join(cell_text(getattr(part, "text", part)) for part in value)
+                except Exception:
+                    pass
+            return str(value)
+
+        sheet_rows: list[tuple[str, list[list[str]]]] = []
+        workbook = None
         try:
-            workbook = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
-            sheet = cast(Any, workbook.active)
-            rows = [list(row) for row in sheet.iter_rows(values_only=True)]
-            workbook.close()
+            workbook = load_workbook(io.BytesIO(data), data_only=True, read_only=False, rich_text=True)
+            for ws in workbook.worksheets:
+                rows = [[cell_text(cell) for cell in row] for row in ws.iter_rows(values_only=True)]
+                sheet_rows.append((str(ws.title or ""), rows))
         except Exception as exc:
             raise InvalidInputError("偏离表文件无法读取", field="file") from exc
+        finally:
+            if workbook is not None:
+                try:
+                    workbook.close()
+                except Exception:
+                    pass
 
         def norm(value: Any) -> str:
             text = re.sub(r"\b(?:REQ|ROW|EVD|GAP|MOD|BLK|DEV|DOC)-[A-Za-z0-9]+\b", "", str(value or ""))
@@ -498,28 +524,47 @@ class _DeviationImportEditedMixin(_DeviationBase):
         def quote_hash(value: Any) -> str:
             return hashlib.sha1(norm(value).encode()).hexdigest()[:16]
 
-        header_index = 0
-        headers: list[str] = []
-        for idx, row in enumerate(rows[:8]):
-            cells = [str(cell or "").strip() for cell in row]
-            if sum(1 for cell in cells if cell) >= 2 and any(
-                    token in "".join(cells) for token in ("序号", "招标", "投标", "偏离", "应答")):
-                header_index, headers = idx, cells
-                break
+        def build_layout(rows: list[list[str]]) -> dict[str, Any] | None:
+            header_index, headers = 0, []
+            found = False
+            for idx, row in enumerate(rows[:8]):
+                cells = [str(cell or "").strip() for cell in row]
+                if sum(1 for cell in cells if cell) >= 2 and any(
+                        token in "".join(cells) for token in ("序号", "招标", "投标", "偏离", "应答")):
+                    header_index, headers, found = idx, cells, True
+                    break
+            if not found:
+                return None
 
-        def col(*tokens: str, exclude: tuple[str, ...] = ()) -> int | None:
-            for cidx, name in enumerate(headers):
-                if any(token in name for token in tokens) and not any(ex in name for ex in exclude):
-                    return cidx
-            return None
+            def col(*tokens: str, exclude: tuple[str, ...] = ()) -> int | None:
+                for cidx, name in enumerate(headers):
+                    if any(token in name for token in tokens) and not any(ex in name for ex in exclude):
+                        return cidx
+                return None
 
-        seq_col = col("序号", "项次")
-        clause_col = col("条款", "条目", "章节", "位置")
-        tender_col = col("招标规格", "招标要求", "招标技术", "技术要求", "需求原文")
-        bid_col = col("投标规格", "我方应答", "投标响应", "响应规格", "应答")
-        verdict_col = col("偏离结论", "偏离情况", "是否偏离", "偏离与否")
-        note_col = col("偏离说明", "偏离原因", "备注", "说明", exclude=("招标", "投标"))
-        req_col = col("REQ", "需求编号", "条款编号")
+            layout = {
+                "header_index": header_index,
+                "headers": headers,
+                "seq_col": col("序号", "项次"),
+                "clause_col": col("条款", "条目", "章节", "位置"),
+                "tender_col": col("招标规格", "招标要求", "招标技术", "技术要求", "需求原文"),
+                "bid_col": col("投标规格", "我方应答", "投标响应", "响应规格", "应答"),
+                "verdict_col": col("偏离结论", "偏离情况", "是否偏离", "偏离与否"),
+                "note_col": col("偏离说明", "偏离原因", "备注", "说明", exclude=("招标", "投标")),
+                "req_col": col("REQ", "需求编号", "条款编号"),
+            }
+            if layout["tender_col"] is None or layout["bid_col"] is None:
+                return None
+            return layout
+
+        sheets: list[tuple[str, list[list[str]], dict[str, Any]]] = []
+        for title, rows in sheet_rows:
+            layout = build_layout(rows)
+            if layout is not None:
+                sheets.append((title, rows, layout))
+        if not sheets:
+            raise InvalidInputError("偏离表缺少可识别的偏离主表表头", field="file")
+
         verdict_map = {"无偏离": "none", "正偏离": "positive", "负偏离": "negative",
                        "待复核": "pending_evidence", "待确认": "pending_evidence",
                        "none": "none", "positive": "positive", "negative": "negative",
@@ -528,13 +573,15 @@ class _DeviationImportEditedMixin(_DeviationBase):
             "matched_rows": 0, "changed_and_locked_rows": 0,
             "unchanged_rows": 0, "unmatched_rows": 0,
             "locked_row_ids": [], "updated_row_ids": [], "changed_fields": [],
+            "scanned_sheets": [title for title, _rows, _layout in sheets],
         }
         with self.repo.transaction(scope, actor) as (_paths, conn, _repo):
             from core.services.workbench.deviation.confirmation import require_deviation_write_confirmation
             active_rows = conn.execute(
-                "SELECT c.row_id,c.display_order,c.readiness,c.verdict AS current_verdict,"
+                "SELECT c.row_id,c.display_order,c.readiness,c.domain AS current_domain,"
+                "c.verdict AS current_verdict,"
                 "d.req_id,d.requirement_revision,d.response_text,d.body_json,d.verdict,"
-                "d.evidence_ids_json,d.vendor_anchors_json,r.clause_label,r.source_quote "
+                "d.evidence_ids_json,d.vendor_anchors_json,d.rich_spans_json,r.clause_label,r.source_quote "
                 "FROM deviation_current c JOIN deviation_rows_v11 d ON d.project_id=c.project_id "
                 "AND d.lot_id=c.lot_id AND d.row_id=c.row_id AND d.revision=c.current_revision "
                 "LEFT JOIN v11_requirements r ON r.project_id=c.project_id AND r.lot_id=c.lot_id "
@@ -561,86 +608,199 @@ class _DeviationImportEditedMixin(_DeviationBase):
             def pick(cands: list[Any]) -> Any:
                 return next((c for c in cands if str(c["row_id"]) not in used), None)
 
-            for _rindex, row in enumerate(rows[header_index + 1:], start=header_index + 2):
-                if not any(str(cell or "").strip() for cell in row):
-                    continue
+            def domain_hint(title: str) -> str | None:
+                title_norm = normalize_header_text(title)
+                has_tech = "技术" in title_norm
+                has_biz = "商务" in title_norm or "资格" in title_norm
+                if has_tech and not has_biz:
+                    return "technical"
+                if has_biz and not has_tech:
+                    return "commercial"
+                return None
 
-                def cell_at(index: int | None, current: Any = row) -> str:
-                    if index is None or index >= len(current) or current[index] is None:
-                        return ""
-                    return str(current[index]).strip()
+            for title, rows, layout in sheets:
+                header_index = int(layout["header_index"])
+                seq_col = layout["seq_col"]
+                clause_col = layout["clause_col"]
+                tender_col = layout["tender_col"]
+                bid_col = layout["bid_col"]
+                verdict_col = layout["verdict_col"]
+                note_col = layout["note_col"]
+                req_col = layout["req_col"]
+                hint = domain_hint(title)
+                for _rindex, row in enumerate(rows[header_index + 1:], start=header_index + 2):
+                    if not any(str(cell or "").strip() for cell in row):
+                        continue
 
-                req_text, clause_text = cell_at(req_col), cell_at(clause_col)
-                tender_text, bid_text = cell_at(tender_col), cell_at(bid_col)
-                if not any((req_text, clause_text, tender_text, bid_text)):
-                    continue
-                matched = pick(by_req.get(req_text, [])) if req_text else None
-                qh = quote_hash(tender_text) if tender_text else ""
-                if matched is None and (tender_text or clause_text):
-                    cl = norm(clause_text)
-                    matched = (pick(by_clause.get((cl, qh), [])) if (cl and qh) else None) or (pick(by_quote.get(qh, [])) if qh else None)
-                if matched is None and clause_text and tender_text:
-                    best = None
-                    for cand in active_rows:
-                        if str(cand["row_id"]) in used or norm(cand["clause_label"]) != norm(clause_text):
-                            continue
-                        ratio = SequenceMatcher(None, norm(cand["source_quote"])[:300], norm(tender_text)[:300]).ratio()
-                        if ratio >= 0.92 and (best is None or ratio > best[0]):
-                            best = (ratio, cand)
-                    matched = best[1] if best is not None else None
-                if matched is None and seq_col is not None:
-                    raw_seq = cell_at(seq_col)
-                    if raw_seq.isdigit():
-                        idx = int(raw_seq) - 1
-                        if 0 <= idx < len(active_rows) and str(active_rows[idx]["row_id"]) not in used:
-                            matched = active_rows[idx]
-                if matched is None:
-                    result["unmatched_rows"] += 1
-                    continue
-                result["matched_rows"] += 1
-                row_id = str(matched["row_id"])
-                used.add(row_id)
-                current_response = str(matched["response_text"] or "")
-                body_json = json_load(matched["body_json"], {}) or {}
-                current_note = str(body_json.get("deviation_note") or "")
-                current_flag = str(body_json.get("deviation_flag") or "")
-                current_verdict_zh = {"none": "无偏离", "positive": "正偏离", "negative": "负偏离", "pending_evidence": "待复核"}.get(current_flag, current_flag)
-                verdict_text, note_text = cell_at(verdict_col), cell_at(note_col)
-                new_flag = verdict_map.get(verdict_text, current_flag or "none")
-                new_note = note_text if note_text != current_verdict_zh else current_note
-                mw = re.match(r"^(无偏离|正偏离|负偏离|待复核)（(.*)）$", note_text, re.S)
-                if mw and mw.group(1) == current_verdict_zh:
-                    new_note = mw.group(2)
-                changed_fields: list[str] = []
-                if bid_text and bid_text != current_response:
-                    changed_fields.append("response_text")
-                if verdict_text and new_flag != current_flag:
-                    changed_fields.append("deviation_verdict")
-                if note_text and new_note != current_note and note_text != current_verdict_zh:
-                    changed_fields.append("deviation_note")
-                if not changed_fields:
-                    result["unchanged_rows"] += 1
-                    continue
-                new_response = bid_text if "response_text" in changed_fields else current_response
-                if new_flag not in _FLAG_VERDICT:
-                    new_flag = current_flag if current_flag in _FLAG_VERDICT else "none"
-                staged.append((matched, row_id, body_json, new_response, new_note, new_flag, changed_fields))
+                    def cell_at(index: int | None, current: Any = row) -> str:
+                        if index is None or index >= len(current) or current[index] is None:
+                            return ""
+                        return str(current[index]).strip()
+
+                    req_text, clause_text = cell_at(req_col), cell_at(clause_col)
+                    tender_text, bid_text = cell_at(tender_col), cell_at(bid_col)
+                    if not any((req_text, clause_text, tender_text, bid_text)):
+                        continue
+                    matched = pick(by_req.get(req_text, [])) if req_text else None
+                    qh = quote_hash(tender_text) if tender_text else ""
+                    if matched is None and (tender_text or clause_text):
+                        cl = norm(clause_text)
+                        matched = (pick(by_clause.get((cl, qh), [])) if (cl and qh) else None) or (pick(by_quote.get(qh, [])) if qh else None)
+                    if matched is None and clause_text and tender_text:
+                        best = None
+                        for cand in active_rows:
+                            if str(cand["row_id"]) in used or norm(cand["clause_label"]) != norm(clause_text):
+                                continue
+                            if hint and str(cand["current_domain"] or "") != hint:
+                                continue
+                            ratio = SequenceMatcher(None, norm(cand["source_quote"])[:300], norm(tender_text)[:300]).ratio()
+                            if ratio >= 0.92 and (best is None or ratio > best[0]):
+                                best = (ratio, cand)
+                        matched = best[1] if best is not None else None
+                    if matched is None and seq_col is not None:
+                        raw_seq = cell_at(seq_col)
+                        if raw_seq.isdigit():
+                            idx = int(raw_seq) - 1
+                            seq_pool = [c for c in active_rows if not hint or str(c["current_domain"] or "") == hint]
+                            if 0 <= idx < len(seq_pool) and str(seq_pool[idx]["row_id"]) not in used:
+                                matched = seq_pool[idx]
+                    if matched is None:
+                        result["unmatched_rows"] += 1
+                        continue
+                    result["matched_rows"] += 1
+                    row_id = str(matched["row_id"])
+                    used.add(row_id)
+                    current_response = str(matched["response_text"] or "")
+                    body_json = json_load(matched["body_json"], {}) or {}
+                    current_note = str(body_json.get("deviation_note") or "")
+                    current_flag = str(body_json.get("deviation_flag") or "")
+                    current_verdict_zh = {"none": "无偏离", "positive": "正偏离", "negative": "负偏离", "pending_evidence": "待复核"}.get(current_flag, current_flag)
+                    verdict_text, note_text = cell_at(verdict_col), cell_at(note_col)
+                    new_flag = verdict_map.get(verdict_text, current_flag or "none") if verdict_text else (current_flag or "none")
+                    new_note = note_text if note_text != current_verdict_zh else current_note
+                    mw = re.match(r"^(无偏离|正偏离|负偏离|待复核)（(.*)）$", note_text, re.S)
+                    if mw and mw.group(1) == current_verdict_zh:
+                        new_note = mw.group(2)
+                    changed_fields: list[str] = []
+                    if bid_text != current_response:
+                        changed_fields.append("response_text")
+                    if verdict_text and new_flag != current_flag:
+                        changed_fields.append("deviation_verdict")
+                    if new_note != current_note:
+                        changed_fields.append("deviation_note")
+                    if not changed_fields:
+                        result["unchanged_rows"] += 1
+                        continue
+                    new_response = bid_text if "response_text" in changed_fields else current_response
+                    if new_flag not in _FLAG_VERDICT:
+                        new_flag = current_flag if current_flag in _FLAG_VERDICT else "none"
+                    staged.append((matched, row_id, body_json, new_response, new_note, new_flag, changed_fields))
             changed_req_ids = list(dict.fromkeys(str(item[0]["req_id"]) for item in staged if item[0]["req_id"]))
             require_deviation_write_confirmation(
                 self.repo, scope, actor, conn=conn, confirmation_id=confirmation_id,
                 req_ids=changed_req_ids or None, check_all=False)
+
+            def active_evidence_ids(ids: list[str]) -> list[str]:
+                if not ids:
+                    return []
+                placeholders = ",".join("?" for _ in ids)
+                rows = conn.execute(
+                    f"SELECT evidence_id, locator_json FROM evidences WHERE project_id=? AND lot_id=? "
+                    f"AND evidence_id IN ({placeholders})",
+                    (scope.project_id, scope.lot_id, *ids),
+                ).fetchall()
+                active: set[str] = set()
+                for er in rows:
+                    loc = json_load(er["locator_json"], {}) or {}
+                    if loc.get("active", True):
+                        active.add(str(er["evidence_id"]))
+                return [str(eid) for eid in ids if str(eid) in active]
+
+            def spans_for(text: str, existing: Any, color: str) -> list[dict[str, Any]]:
+                if not text:
+                    return []
+                existing_list = existing if isinstance(existing, list) else []
+                concat = "".join(str(s.get("text") or "") for s in existing_list if isinstance(s, dict))
+                if color == "red":
+                    if existing_list and concat == text and any(
+                            isinstance(s, dict) and str(s.get("color") or "") == "red" for s in existing_list):
+                        return existing_list
+                    return [{"text": text, "color": "red", "source": "human_edit_unverified", "asset_id": None, "vendor_id": None}]
+                if existing_list and concat == text and all(
+                        isinstance(s, dict) and str(s.get("color") or "") != "red" for s in existing_list):
+                    return existing_list
+                return [{"text": text, "color": "black", "source": "human_edit", "asset_id": None, "vendor_id": None}]
+
+            readiness_results: list[dict[str, Any]] = []
             for matched, row_id, body_json, new_response, new_note, new_flag, changed_fields in staged:
+                evidence_ids = json_load(matched["evidence_ids_json"], []) or []
+                active_ev = active_evidence_ids(evidence_ids)
+                had_evidence_refs = bool(evidence_ids)
+                evidence_revoked = had_evidence_refs and not active_ev
+                evidence_sufficient = bool(active_ev)
+                current_readiness = str(
+                    matched["readiness"] or body_json.get("readiness_color")
+                    or ("black_ready" if evidence_ids else "red_pending")
+                )
+                current_red_reason = body_json.get("red_reason")
+                raw_spans = body_json.get("rich_spans")
+                if not isinstance(raw_spans, list) or not raw_spans:
+                    raw_spans = json_load(matched["rich_spans_json"], []) or []
+                note_only = set(changed_fields) <= {"deviation_note"}
+                response_changed = "response_text" in changed_fields
+                response_cleared = response_changed and not new_response.strip()
+                if response_cleared:
+                    readiness = "red_pending"
+                    red_reason = "应答已清空，待补充有效应答"
+                    if new_flag in {"none", "positive"}:
+                        new_flag = "pending_evidence"
+                    spans = []
+                elif evidence_revoked:
+                    readiness = "red_pending"
+                    red_reason = current_red_reason or "证据已撤销或失效，待重新核验"
+                    if new_flag in {"none", "positive"}:
+                        new_flag = "pending_evidence"
+                    spans = spans_for(new_response, None if response_changed else raw_spans, "red")
+                elif evidence_sufficient:
+                    if current_readiness != "black_ready" and (note_only or not response_changed):
+                        readiness = current_readiness if current_readiness in {"red_pending", "needs_vendor_confirm"} else "red_pending"
+                        red_reason = current_red_reason or "待人工复核"
+                        if new_flag in {"none", "positive"}:
+                            new_flag = "pending_evidence"
+                        spans = spans_for(new_response, None if response_changed else raw_spans, "red")
+                    else:
+                        readiness = "black_ready"
+                        red_reason = None
+                        spans = spans_for(new_response, None if response_changed else raw_spans, "black")
+                elif current_readiness == "black_ready" and not had_evidence_refs:
+                    readiness = "black_ready"
+                    red_reason = None
+                    spans = spans_for(new_response, None if response_changed else raw_spans, "black")
+                else:
+                    readiness = current_readiness if current_readiness in {"red_pending", "needs_vendor_confirm"} else "red_pending"
+                    red_reason = current_red_reason or "缺可复核证据，待补证"
+                    if new_flag in {"none", "positive"}:
+                        new_flag = "pending_evidence"
+                    spans = spans_for(new_response, None if response_changed else raw_spans, "red")
+                if new_flag not in _FLAG_VERDICT:
+                    new_flag = "pending_evidence" if readiness != "black_ready" else "none"
+                verdict = _FLAG_VERDICT.get(new_flag, "needs_review")
+                evidence_to_write = active_ev if had_evidence_refs else evidence_ids
+                anchors = json_load(matched["vendor_anchors_json"], []) or []
+                if had_evidence_refs:
+                    active_set = set(active_ev)
+                    anchors = [a for a in anchors if isinstance(a, dict) and str(a.get("evidence_id") or "") in active_set]
                 body_json.update({
-                    "deviation_flag": new_flag, "deviation_note": new_note, "verdict": _FLAG_VERDICT.get(new_flag, "needs_review"),
-                    "readiness_color": "black_ready", "red_reason": None, "human_locked": True,
-                    "rich_spans": [{"text": new_response, "color": "black", "source": "human_edit", "asset_id": None, "vendor_id": None}],
+                    "deviation_flag": new_flag, "deviation_note": new_note, "verdict": verdict,
+                    "readiness_color": readiness, "red_reason": red_reason, "human_locked": True,
+                    "rich_spans": spans,
                 })
                 self._write_row(
                     conn, scope, actor, row_id, str(matched["req_id"] or ""),
                     int(matched["requirement_revision"] or 1), body_json,
-                    response_text=new_response, verdict=_FLAG_VERDICT.get(new_flag, "needs_review"),
-                    evidence_ids=json_load(matched["evidence_ids_json"], []) or [],
-                    vendor_anchors=json_load(matched["vendor_anchors_json"], []) or [],
+                    response_text=new_response, verdict=verdict,
+                    evidence_ids=evidence_to_write,
+                    vendor_anchors=anchors,
                     needs_sync=False, normalize_response=False,
                 )
                 conn.execute(
@@ -649,11 +809,17 @@ class _DeviationImportEditedMixin(_DeviationBase):
                     (iso(), actor.operator, scope.project_id, scope.lot_id, row_id))
                 self._audit(conn, scope, actor, row_id, "row.import_edited", {
                     "file": filename, "changed_fields": changed_fields, "human_locked": True,
+                    "readiness_color": readiness,
                 })
                 result["changed_and_locked_rows"] += 1
                 result["locked_row_ids"].append(row_id)
                 result["updated_row_ids"].append(row_id)
                 result["changed_fields"].append({"row_id": row_id, "fields": changed_fields})
+                readiness_results.append({
+                    "row_id": row_id, "readiness_color": readiness, "red_reason": red_reason,
+                    "evidence_revoked": evidence_revoked,
+                })
+            result["readiness_by_row"] = readiness_results
         return result
 
     def import_edited_deviation(self, scope: Scope, actor: ActorContext, **kwargs: Any) -> dict[str, Any]:

@@ -349,13 +349,17 @@ def deviation_export_xlsx(
         data, artifact_id = _local_export_bytes(service, scope, payload)
         verify_service = getattr(service.workbench, "verify", None)
         if verify_service is not None and hasattr(verify_service, "validate_deviation_export_bytes"):
-            precheck = verify_service.validate_deviation_export_bytes(scope, rt.actor(), data, domain="commercial" if body_domain == "commercial" else "technical")
+            precheck = verify_service.validate_deviation_export_bytes(
+                scope,
+                rt.actor(),
+                data,
+                domain="all" if body_domain == "both" else body_domain,
+            )
         else:
             from core.services.workbench.verify import validate_deviation_workbook_bytes
 
             precheck = validate_deviation_workbook_bytes(data)
-    anomalies = [a for a in (precheck.get("anomalies") or [])
-                 if not (body_domain == "both" and "只允许一张" in str(a.get("evidence") or ""))]
+    anomalies = list(precheck.get("anomalies") or [])
     if anomalies:
         _emit_payload({**precheck, "anomalies": anomalies, "kind": "deviation_export_precheck",
                        "export_rejected": True, "artifact_id": artifact_id, "target_out": str(out)})

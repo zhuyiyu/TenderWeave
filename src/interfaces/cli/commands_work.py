@@ -56,11 +56,15 @@ def work_prepare(project: str | None = typer.Option(None, "--project", "-p"), lo
                  kind: str | None = typer.Option(None, "--kind"), run: str | None = typer.Option(None, "--run"), part: str | None = typer.Option(None, "--part"),
                  file: Path | None = typer.Option(None, "--file"), source_doc_id: str | None = typer.Option(None, "--source-doc-id"),
                  parts: int | None = typer.Option(None, "--parts", min=1, max=200), units_per_part: int | None = typer.Option(None, "--units-per-part", min=1, max=500),
-                 supplement_run: str | None = typer.Option(None, "--supplement-run")) -> None:
+                 supplement_run: str | None = typer.Option(None, "--supplement-run"),
+                 merge_mode: str = typer.Option("replace", "--merge-mode", help="tender.extract 发布模式：replace 替换整版（默认）/ merge 并入其他来源现行条款")) -> None:
+    if merge_mode not in {"replace", "merge"}:
+        raise InvalidInputError("--merge-mode 仅支持 replace / merge", field="merge_mode")
     rt, scope, actor, dry = _ctx(project, lot)
     out = prepare_work(rt.root, scope, actor, engine=rt.engine, kind=kind, run=run, part=part, file=file,
                        source_doc_id=source_doc_id, parts_count=parts, units_per_part=units_per_part,
-                       idempotency_key=rt.idempotency_key, dry_run=dry, supplement_run=supplement_run)
+                       idempotency_key=rt.idempotency_key, dry_run=dry, supplement_run=supplement_run,
+                       merge_mode=merge_mode)
     if rt.out is not None and out.get("packet") is not None:
         if dry:
             out["out_planned"] = str(rt.out)

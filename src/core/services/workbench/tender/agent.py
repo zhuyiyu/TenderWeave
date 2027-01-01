@@ -9,6 +9,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from xml.etree import ElementTree as ET
 
 from core.errors import InvalidInputError, InvalidStateError
@@ -137,7 +138,14 @@ def _read_pkt(paths, lot: str, run: str, part: str) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 def _open_unread(conn, scope):
-    return conn.execute("SELECT warning_id,unit_ref,page_or_section FROM tender_extraction_warnings WHERE project_id=? AND lot_id=? AND state='open' AND warning_kind='scanned_page_unocr' AND reason_code='UNREAD_PAGE_NO_VISION' ORDER BY created_at, warning_id", (scope.project_id, scope.lot_id)).fetchall()
+    return conn.execute(
+        "SELECT warning_id,unit_ref,page_or_section FROM tender_extraction_warnings "
+        "WHERE project_id=? AND lot_id=? AND state='open' AND ("
+        "(warning_kind='scanned_page_unocr' AND reason_code='UNREAD_PAGE_NO_VISION') OR "
+        "reason_code='UNREAD_SPREADSHEET_ATTACHMENT'"
+        ") ORDER BY created_at, warning_id",
+        (scope.project_id, scope.lot_id),
+    ).fetchall()
 
 def _extract_prepare(fn, data, parts_count, units_per_part, conn, scope, kw):
     sup_for = str(kw.get("supplement_run") or "")
@@ -151,6 +159,23 @@ def _extract_prepare(fn, data, parts_count, units_per_part, conn, scope, kw):
         chunks = _pack(_slices(ex), parts_count, units_per_part)
         _need(not chunks, "补读可读副本未解析出有效文字切片", field="file")
         return chunks, {"run_extra": {"supplement_for": sup_for, "prior_unread": prior, "chapters": _ch_rows(ex["chapters"])}, "source_kind": "reference", "plan_extra": {"mode": "supplement", "prior_unread_count": len(prior)}}
+    merge_mode = str(kw.get("merge_mode") or "replace").strip().lower()
+    _need(merge_mode not in {"replace", "merge"}, "--merge-mode 仅支持 replace / merge", field="merge_mode")
+    if Path(fn).suffix.lower() == ".xlsx":
+        entry = {
+            "id": "", "text": "", "parent_text": "", "locator": f"表格附件:{fn}", "page": None,
+            "chapter_path": "", "unread": True, "must": False,
+            "pg_label": f"表格附件：{fn}", "kind": "spreadsheet_attachment", "attachment_kind": "spreadsheet",
+        }
+        chunks = _pack([entry], parts_count, units_per_part)
+        return chunks, {
+            "run_extra": {"chapters": [], "merge_mode": merge_mode, "spreadsheet_attachment": True},
+            "source_kind": "procurement",
+            "plan_extra": {
+                "mode": "extract", "merge_mode": merge_mode, "unread_planned": 1,
+                "chapter_count": 0, "spreadsheet_unread_planned": 1,
+            },
+        }
     ex = _parse_doc(fn, data, procurement=True)
     def scan_e(su):
         pg = (su.meta or {}).get("logical_page")
@@ -159,12 +184,12 @@ def _extract_prepare(fn, data, parts_count, units_per_part, conn, scope, kw):
     merged = [e for _, e in sorted(tagged, key=lambda x: x[0])]
     chunks = _pack(merged, parts_count, units_per_part)
     _need(not chunks, "招标文件未解析出可切分的正文或扫描页", field="file")
-    return chunks, {"run_extra": {"chapters": _ch_rows(ex["chapters"])}, "source_kind": "procurement", "plan_extra": {"mode": "extract", "unread_planned": len(ex["scans"]), "chapter_count": len(ex["chapters"])}}
+    return chunks, {"run_extra": {"chapters": _ch_rows(ex["chapters"]), "merge_mode": merge_mode}, "source_kind": "procurement", "plan_extra": {"mode": "extract", "merge_mode": merge_mode, "unread_planned": len(ex["scans"]), "chapter_count": len(ex["chapters"])}}
 
 def _extract_packet(domain, run_id, scope, part_id, base_rev, ref, chunk, info):
     is_sup = bool((info.get("run_extra") or {}).get("supplement_for"))
     srcs = [{k: v for k, v in u.items() if k != "key"} for u in chunk]
-    targets = [{"id": s["id"], "locator": s["locator"], "page": s.get("page"), "kind": "scan_page" if s.get("unread") else "text_slice", "must_extract": bool(s.get("must")), "unread_expected": bool(s.get("unread"))} for s in srcs]
+    targets = [{"id": s["id"], "locator": s["locator"], "page": s.get("page"), "kind": str(s.get("kind") or ("scan_page" if s.get("unread") else "text_slice")), "must_extract": bool(s.get("must")), "unread_expected": bool(s.get("unread"))} for s in srcs]
     core = {**_base(domain, run_id, scope, part_id, base_rev, ref), "targets": targets, "sources": srcs}
     core["prior_unread" if is_sup else "unread_candidates"] = info["run_extra"]["prior_unread"] if is_sup else [t["id"] for t in targets if t["unread_expected"]]
     tpl = {"schema": "tw.result/1", "kind": domain.kind, "run": run_id, "part": part_id, "epoch": 1, "requirements": [{"local_id": f"{part_id}-1", "unit_ids": [srcs[0]["id"]] if srcs else [], "quote": "", "domain": "technical", "importance_level": "normal", "owner": "bidder", "material_kind": None, "product_group": None}], "skipped": [], "unread": [], "timeline": []}
@@ -281,22 +306,62 @@ def _backfill_coords(prepared: list, merged: list) -> None:
             if (m0.source_cell_coords or {}).get("logical_page"):
                 it["anchor_locator"]["page"] = m0.source_cell_coords["logical_page"]
 
+def _merge_result_payload(summary: dict[str, Any], total: int) -> dict[str, Any]:
+    added = list(summary.get("added_req_ids") or [])
+    kept = list(summary.get("kept_req_ids") or [])
+    removed = list(summary.get("removed_req_ids") or [])
+    updated = list(summary.get("updated_req_ids") or [])
+    return {
+        "merge_mode": str(summary.get("merge_mode") or "replace"),
+        "added": added,
+        "kept": kept,
+        "removed": removed,
+        "added_requirements": added,
+        "kept_requirements": kept,
+        "removed_requirements": removed,
+        "disappeared_requirements": removed,
+        "updated_req_ids": updated,
+        "merge_diff": {"added": added, "kept": kept, "removed": removed, "updated": updated},
+        "requirement_count": int(total),
+    }
+
 def _extract_publish(paths, conn, scope, actor, m, recs, *, dry_run, engine, operation_key, projects_root):
     ref, repo = m["source_ref"], WorkbenchRepository(projects_root)
     is_sup = bool((m.get("extra") or {}).get("supplement_for"))
+    merge_mode = str((m.get("extra") or {}).get("merge_mode") or "replace").strip().lower()
+    _need(merge_mode not in {"replace", "merge"}, "merge_mode 仅支持 replace / merge", field="merge_mode")
+    spreadsheet_attachment = bool((m.get("extra") or {}).get("spreadsheet_attachment"))
     src_row = conn.execute("SELECT * FROM sources WHERE project_id=? AND lot_id=? AND source_doc_id=?", (scope.project_id, scope.lot_id, ref["source_doc_id"])).fetchone()
     loaded = load_registered_source_bytes(paths, scope, dict(src_row)) if src_row is not None else None
     if loaded is None:
         raise InvalidStateError("来源原件不可读，无法发布")
-    ex = _parse_doc(loaded[0], loaded[1], procurement=not is_sup)
-    parsed = ex["parsed"]
+    if spreadsheet_attachment:
+        parsed = SimpleNamespace(sha256=ref["sha256"], units=[])
+        ex = {"parsed": parsed, "scans": [], "cleaned": [], "chapters": [], "lp": {}}
+    else:
+        ex = _parse_doc(loaded[0], loaded[1], procurement=not is_sup)
+        parsed = ex["parsed"]
     slices_all = [_dslice(s) for p in m["parts"] for s in _read_pkt(paths, scope.lot_id, m["run"], p["part"])["sources"] if not s.get("unread")]
     merged = _merge_and_reconstruct_requirements([_AIRequirement(**d) for p in m["parts"] for d in (recs[p["part"]].get("items") or [])], [], slices_all)
     chs = (m.get("extra") or {}).get("chapters") or _ch_rows(ex["chapters"])
     sref = {"source_doc_id": ref["source_doc_id"], "version": int(ref["version"]), "sha256": ref["sha256"]}
     tl_payload = _merge_tl(parsed.units, [t for p in m["parts"] for t in ((recs[p["part"]].get("domain_result") or {}).get("timeline") or [])], sref, rule_wins=not is_sup)
     if dry_run:
-        return {"would_publish": True, "requirement_count": len(merged), "chapter_count": len(chs), "mode": "supplement" if is_sup else "extract"}
+        mode = "supplement" if is_sup else ("merge" if merge_mode == "merge" else "extract")
+        out = {"would_publish": True, "requirement_count": len(merged), "chapter_count": len(chs), "mode": mode, "merge_mode": merge_mode}
+        if not is_sup and merge_mode == "merge":
+            preview_svc = _svc(projects_root)
+            preview_prepared, _ = preview_svc._prepare_requirements_for_publish(ai_requirements=merged, parsed=parsed, analysis_units=parsed.units, source_doc_id=ref["source_doc_id"], is_pdf_doc=False, stage2_preview=None, pdf_words=[])
+            preview_plan = preview_svc._merge_plan(conn, scope, ref["source_doc_id"], preview_prepared)
+            preview_total = len(preview_plan["added_req_ids"]) + len(preview_plan["updated_req_ids"]) + len(preview_plan["kept_req_ids"])
+            out.update(_merge_result_payload({
+                "merge_mode": "merge",
+                "added_req_ids": preview_plan["added_req_ids"],
+                "updated_req_ids": preview_plan["updated_req_ids"],
+                "kept_req_ids": preview_plan["kept_req_ids"],
+                "removed_req_ids": preview_plan["removed_req_ids"],
+            }, preview_total))
+        return out
     now, svc = iso(), _svc(projects_root)
     base_before = int(repo.state(conn, scope)["baseline_revision"])
     prepared, _ = svc._prepare_requirements_for_publish(ai_requirements=merged, parsed=parsed, analysis_units=parsed.units, source_doc_id=ref["source_doc_id"], is_pdf_doc=False, stage2_preview=None, pdf_words=[])
@@ -310,20 +375,36 @@ def _extract_publish(paths, conn, scope, actor, m, recs, *, dry_run, engine, ope
             smap = {s["id"]: s for s in _read_pkt(paths, scope.lot_id, m["run"], p["part"])["sources"]}
             for uid in recs[p["part"]].get("unread") or []:
                 ms, wid = smap.get(uid) or {}, new_id("WARN")
+                is_sheet_attachment = (
+                    str(ms.get("kind") or "") == "spreadsheet_attachment"
+                    or str(ms.get("attachment_kind") or "") == "spreadsheet"
+                )
                 pg, loc = ms.get("page"), str(ms.get("locator") or "")
                 pl, gid = (str(ms.get("pg_label") or f"第{pg}页") if pg else loc), f"{p['part']}:{uid}"
-                umap.append({"gap_id": gid, "warning_id": wid})
-                gaps.append({"unit_id": uid, "gap_id": gid, "page": pg, "locator": loc, "page_or_section": pl, "warning_id": wid, "state": "open"})
-                pw.append({"warning_id": wid, "warning_kind": "scanned_page_unocr", "importance_level": "normal", "unit_ref": gid, "chapter_path": str(ms.get("chapter_path") or "")[:200], "page_or_section": pl, "source_quote": "", "reason_code": "UNREAD_PAGE_NO_VISION", "detail_message": f"{pl}（{loc}）为扫描图片无文字层，未获视觉转录，已单列 unread 缺口；请补可读副本后用 --supplement-run 恢复。", "cell_coords": {}})
+                if is_sheet_attachment:
+                    warning_kind, reason_code, gap_kind = "uncovered_unit", "UNREAD_SPREADSHEET_ATTACHMENT", "spreadsheet_unread"
+                    detail = f"{pl} 为表格类附件，当前未解析其表格内容，已单列 unread 缺口，不静默忽略；请转换为可读文本或人工补录后恢复。"
+                else:
+                    warning_kind, reason_code, gap_kind = "scanned_page_unocr", "UNREAD_PAGE_NO_VISION", "scanned_page_unocr"
+                    detail = f"{pl}（{loc}）为扫描图片无文字层，未获视觉转录，已单列 unread 缺口；请补可读副本后用 --supplement-run 恢复。"
+                umap.append({"gap_id": gid, "warning_id": wid, "kind": gap_kind})
+                gaps.append({"unit_id": uid, "gap_id": gid, "page": pg, "locator": loc, "page_or_section": pl, "warning_id": wid, "state": "open", "kind": gap_kind})
+                pw.append({"warning_id": wid, "warning_kind": warning_kind, "importance_level": "normal", "unit_ref": gid, "chapter_path": str(ms.get("chapter_path") or "")[:200], "page_or_section": pl, "source_quote": "", "reason_code": reason_code, "detail_message": detail, "cell_coords": {}})
         _write_chapters(conn, scope, ref, chs)
-        receipt, _ = svc._publish_procurement_tx(conn, paths, scope, actor, task_id=None, source_doc_id=ref["source_doc_id"], source_version=int(ref["version"]), parsed=parsed, kind="procurement", companion=None, staged=[], precomputed_companion_warnings=[], pending_warnings=pw, prepared_requirements=prepared, chapters=chs, timeline_payload=tl_payload, cleaning_stats={"chapter_count": len(chs), "tender_ocr_log_ids": [], "ocr_entries": []}, chapter_log_ids=[], body_log_ids=[], timeline_log_ids=[], ai_result=None, operation_key=operation_key, request={"work_run": m["run"], "kind": "tender.extract"}, now=now, preview_pdf_artifact_ids=[], source_work_names=[], complete_publication=lambda r: None, on_inline_rag=None, inline_chunk_target=600, inline_overlap=15, publication_committed=lambda: True, telemetry={"batches": len(m["parts"]), "completed_batches": len(m["parts"]), "total_batches": len(m["parts"]), "cumulative_calls": 0}, manage_transaction=False)
+        merge_summary: dict[str, Any] = {}
+        receipt, _ = svc._publish_procurement_tx(conn, paths, scope, actor, task_id=None, source_doc_id=ref["source_doc_id"], source_version=int(ref["version"]), parsed=parsed, kind="procurement", companion=None, staged=[], precomputed_companion_warnings=[], pending_warnings=pw, prepared_requirements=prepared, chapters=chs, timeline_payload=tl_payload, cleaning_stats={"chapter_count": len(chs), "tender_ocr_log_ids": [], "ocr_entries": []}, chapter_log_ids=[], body_log_ids=[], timeline_log_ids=[], ai_result=None, operation_key=operation_key, request={"work_run": m["run"], "kind": "tender.extract"}, now=now, preview_pdf_artifact_ids=[], source_work_names=[], complete_publication=lambda r: None, on_inline_rag=None, inline_chunk_target=600, inline_overlap=15, publication_committed=lambda: True, telemetry={"batches": len(m["parts"]), "completed_batches": len(m["parts"]), "total_batches": len(m["parts"]), "cumulative_calls": 0}, manage_transaction=False, merge_mode=merge_mode, merge_summary=merge_summary)
         nb = int(repo.state(conn, scope)["baseline_revision"])
         m.setdefault("extra", {})["unread_warnings"] = umap
         nxt = _fin_next(scope, projects_root)
         if gaps:
             scmd = f"tw --root {projects_root} --json work prepare -p {scope.project_id} -l {scope.lot_id} --kind tender.extract --supplement-run {m['run']} --file <可读副本.docx>"
-            nxt.insert(1, {"type": "supplement_unread", "reason": "存在 unread 扫描缺口，补可读副本生成补读任务包恢复", "suggested_command": scmd, "command": scmd})
-        return {"baseline_revision": nb, "chapters": chs, "requirement_count": len(prepared), "req_ids": [it["req_id"] for it in prepared], "timeline": _tl_view(conn, scope, nb), "unread": [g["unit_id"] for g in gaps], "unread_unit_ids": [g["unit_id"] for g in gaps], "unread_gaps": gaps, "coverage_state": "partial_unread" if gaps else "complete", "generation_mode": "agent", "task_id": receipt["task_id"], "formal_ids_generated_by": "tender.publish", "pending_confirmations": ["招标范围人工确认（tw tender confirm-scope）"], "next_actions": nxt}
+            nxt.insert(1, {"type": "supplement_unread", "reason": "存在 unread 扫描或表格附件缺口，补可读副本生成补读任务包恢复", "suggested_command": scmd, "command": scmd})
+        current_ids = [str(r["req_id"]) for r in conn.execute("SELECT req_id FROM v11_requirements WHERE project_id=? AND lot_id=? AND is_current=1 ORDER BY COALESCE(source_order, 999999), req_id", (scope.project_id, scope.lot_id)).fetchall()]
+        requirement_count = len(current_ids) if merge_mode == "merge" else len(prepared)
+        req_ids = current_ids if merge_mode == "merge" else [it["req_id"] for it in prepared]
+        out = {"baseline_revision": nb, "chapters": chs, "requirement_count": requirement_count, "req_ids": req_ids, "timeline": _tl_view(conn, scope, nb), "unread": [g["unit_id"] for g in gaps], "unread_unit_ids": [g["unit_id"] for g in gaps], "unread_gaps": gaps, "coverage_state": "partial_unread" if gaps else "complete", "generation_mode": "agent", "task_id": receipt["task_id"], "formal_ids_generated_by": "tender.publish", "pending_confirmations": ["招标范围人工确认（tw tender confirm-scope）"], "next_actions": nxt}
+        out.update(_merge_result_payload(merge_summary, requirement_count))
+        return out
     exist = conn.execute("SELECT req_id, source_quote, source_order FROM v11_requirements WHERE project_id=? AND lot_id=? AND is_current=1", (scope.project_id, scope.lot_id)).fetchall()
     eq = {compact(r["source_quote"]) for r in exist}
     max_num = max([int(r["req_id"].split("-")[1]) for r in exist if re.fullmatch(r"REQ-\d+", str(r["req_id"]))] or [0])

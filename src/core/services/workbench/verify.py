@@ -742,49 +742,81 @@ def validate_deviation_workbook_bytes(
                 actions,
                 details={**base_details, "evidence_sheets": recognition.get("evidence_sheets") or []},
             )
-        main_sheet = str(recognition.get("main_sheet") or "")
-        header_row = int(recognition.get("main_header_row") or 1)
-        columns = dict(recognition.get("main_columns") or {})
-        audit = collect_main_row_validity(
-            workbook[main_sheet],
-            header_row=header_row,
-            tender_col=int(columns.get("tender_spec") or 0),
-            bid_col=int(columns.get("bid_spec") or 0),
-            is_response_ok=_is_substantive_deviation_response,
-        )
+        mains = list(recognition.get("main_sheets") or [])
+        if not mains and recognition.get("main_sheet"):
+            mains = [
+                {
+                    "sheet": str(recognition.get("main_sheet") or ""),
+                    "domain": None,
+                    "header_row": int(recognition.get("main_header_row") or 1),
+                    "columns": dict(recognition.get("main_columns") or {}),
+                }
+            ]
+        main_details: list[dict[str, Any]] = []
+        total_data_rows = 0
+        total_valid_rows = 0
+        for main in mains:
+            main_sheet = str(main.get("sheet") or "")
+            header_row = int(main.get("header_row") or 1)
+            columns = dict(main.get("columns") or {})
+            audit = collect_main_row_validity(
+                workbook[main_sheet],
+                header_row=header_row,
+                tender_col=int(columns.get("tender_spec") or 0),
+                bid_col=int(columns.get("bid_spec") or 0),
+                is_response_ok=_is_substantive_deviation_response,
+            )
+            total_data_rows += int(audit["data_row_count"])
+            total_valid_rows += int(audit["valid_row_count"])
+            main_details.append(
+                {
+                    "sheet": main_sheet,
+                    "domain": main.get("domain"),
+                    "header_row": header_row,
+                    "columns": columns,
+                    "data_row_count": audit["data_row_count"],
+                    "valid_row_count": audit["valid_row_count"],
+                }
+            )
+            if audit["valid_row_count"] == 0:
+                anomalies.append(
+                    anomaly(
+                        "DEVIATION_FILE_NO_SUBSTANTIVE_ROWS",
+                        severity="blocking",
+                        auto_fixable=False,
+                        target_id=f"{main_sheet}:{header_row}",
+                        evidence=(
+                            f"偏离主表「{main_sheet}」第 {header_row} 行表头下方候选数据行 {audit['data_row_count']} 行中，"
+                            f"有效实质应答行数为 0（招标锚点缺失/无效 {audit['missing_anchor_count']} 行，投标应答非实质 "
+                            f"{audit['weak_response_count']} 行；仅表头/仅佐证页/纯判定词、占位词、公式及 Excel 错误值均不计入）。"
+                            f"示例：{'；'.join(audit['invalid_samples']) or '无数据行'}"
+                        ),
+                    )
+                )
+                draft_kind = str(main.get("domain") or "technical")
+                if draft_kind not in {"technical", "commercial"}:
+                    draft_kind = "technical"
+                actions.append(
+                    {
+                        "actor": "agent",
+                        "command": f"tw deviation draft --kind {draft_kind} --resume",
+                        "reason": f"补齐主表「{main_sheet}」实质应答后重新导出并核验，目标文件未发布",
+                    }
+                )
+        primary = mains[0] if mains else {}
+        columns = dict(primary.get("columns") or {})
         details = {
             **base_details,
-            "main_sheet": main_sheet,
-            "main_header_row": header_row,
+            "main_sheet": primary.get("sheet"),
+            "main_header_row": primary.get("header_row"),
             "main_columns": columns,
             "tender_spec_col": columns.get("tender_spec"),
             "bid_spec_col": columns.get("bid_spec"),
             "evidence_sheets": recognition.get("evidence_sheets") or [],
-            "main_data_row_count": audit["data_row_count"],
-            "main_valid_row_count": audit["valid_row_count"],
+            "main_sheets": main_details,
+            "main_data_row_count": total_data_rows,
+            "main_valid_row_count": total_valid_rows,
         }
-        if audit["valid_row_count"] == 0:
-            anomalies.append(
-                anomaly(
-                    "DEVIATION_FILE_NO_SUBSTANTIVE_ROWS",
-                    severity="blocking",
-                    auto_fixable=False,
-                    target_id=f"{main_sheet}:{header_row}",
-                    evidence=(
-                        f"偏离主表「{main_sheet}」第 {header_row} 行表头下方候选数据行 {audit['data_row_count']} 行中，"
-                        f"有效实质应答行数为 0（招标锚点缺失/无效 {audit['missing_anchor_count']} 行，投标应答非实质 "
-                        f"{audit['weak_response_count']} 行；仅表头/仅佐证页/纯判定词、占位词、公式及 Excel 错误值均不计入）。"
-                        f"示例：{'；'.join(audit['invalid_samples']) or '无数据行'}"
-                    ),
-                )
-            )
-            actions.append(
-                {
-                    "actor": "agent",
-                    "command": "tw deviation draft --kind technical --resume",
-                    "reason": "补齐偏离主表实质应答后重新导出并核验，目标文件未发布",
-                }
-            )
         return _result(anomalies, actions, details=details)
     finally:
         workbook.close()
@@ -1274,6 +1306,7 @@ class WorkbenchVerifyService:
             details["main_sheet"] = file_structure.get("main_sheet")
             details["main_header_row"] = file_structure.get("main_header_row")
             details.update(main_columns=c, tender_spec_col=c.get("tender_spec"), bid_spec_col=c.get("bid_spec"))
+            details["main_sheets"] = file_structure.get("main_sheets") or []
             details["evidence_sheets"] = file_structure.get("evidence_sheets") or []
             details["main_data_row_count"] = file_structure.get("main_data_row_count")
             details["main_valid_row_count"] = file_structure.get("main_valid_row_count")
@@ -1315,6 +1348,7 @@ class WorkbenchVerifyService:
             main_sheet=None,
             main_header_row=None,
             main_columns={},
+            main_sheets=[],
             evidence_sheets=[],
             main_data_row_count=None,
             main_valid_row_count=None,
@@ -1334,7 +1368,39 @@ class WorkbenchVerifyService:
                 bound["main_sheet"] = result.get("main_sheet")
                 bound["main_header_row"] = result.get("main_header_row")
                 bound["main_columns"] = result.get("main_columns") or {}
+                bound["main_sheets"] = list(result.get("main_sheets") or [])
                 bound["evidence_sheets"] = result.get("evidence_sheets") or []
+                if domain == "all":
+                    recognized_mains = list(bound["main_sheets"])
+                    titles = [str(item.get("sheet") or "") for item in recognized_mains]
+                    explicit_dual = len(recognized_mains) >= 2 or any(
+                        "技术偏离表" in title or "商务偏离表" in title for title in titles
+                    )
+                    expected = [d for d in (applicable_domains or []) if d in {"technical", "commercial"}]
+                    if explicit_dual and len(expected) >= 2:
+                        have = {str(item.get("domain") or "") for item in recognized_mains}
+                        missing_domains = [d for d in expected if d not in have]
+                        if missing_domains:
+                            labels = {"technical": "技术", "commercial": "商务"}
+                            anomalies.append(
+                                anomaly(
+                                    "DEVIATION_FILE_MAIN_SHEET_MISSING",
+                                    severity="blocking",
+                                    auto_fixable=False,
+                                    target_id=str(target),
+                                    evidence=(
+                                        f"双域偏离表缺少{'、'.join(labels[d] for d in missing_domains)}偏离主表"
+                                        f"（现有主表：{'、'.join(titles) or '无'}）；删除任一主表均拒绝通过"
+                                    ),
+                                )
+                            )
+                            actions.append(
+                                {
+                                    "actor": "human",
+                                    "command": "tw deviation export-xlsx --domain all --out <偏离表.xlsx>",
+                                    "reason": "重新导出同时包含技术与商务偏离主表的完整工作簿后核验",
+                                }
+                            )
                 self._run_bound_deviation_file_checks(workbook, bound, markers, anomalies, actions, domain=domain)
         finally:
             workbook.close()
@@ -1354,59 +1420,120 @@ class WorkbenchVerifyService:
 
         collect_main_row_validity = sheet_structure.collect_main_row_validity
 
-        main_sheet = str(bound.get("main_sheet") or "")
-        header_row = int(bound.get("main_header_row") or 1)
-        cols = bound.get("main_columns") or {}
+        mains = list(bound.get("main_sheets") or [])
+        if not mains and bound.get("main_sheet"):
+            mains = [
+                {
+                    "sheet": str(bound.get("main_sheet") or ""),
+                    "domain": None,
+                    "header_row": int(bound.get("main_header_row") or 1),
+                    "columns": dict(bound.get("main_columns") or {}),
+                }
+            ]
         answer_roles = ("bid_spec", "deviation_note", "deviation_verdict")
-        answer_cols = {int(cols[role]) for role in answer_roles if cols.get(role)}
         try:
-            ws = workbook[main_sheet]
-            header_iter = ws.iter_rows(min_row=header_row, max_row=header_row, values_only=True)
-            header_values = next(iter(header_iter), ())
-            for col_no, header_value in enumerate(header_values, start=1):
-                header_role = sheet_structure._HEADER_ALIASES.get(sheet_structure.normalize_header_text(header_value))
-                if header_role in answer_roles:
-                    answer_cols.add(col_no)
-            for merged in list(ws.merged_cells.ranges):
-                if merged.max_col - merged.min_col + 1 >= 3:
-                    anomalies.append(
-                        anomaly(
-                            "DEVIATION_INEQUALITY_REMAINING",
-                            target_id=f"{ws.title}!{merged.coord}",
-                            evidence=f"主表存在跨 {merged.max_col - merged.min_col + 1} 列合并分组标题横幅行",
-                        )
+            total_data_rows = 0
+            total_valid_rows = 0
+            for main in mains:
+                main_sheet = str(main.get("sheet") or "")
+                header_row = int(main.get("header_row") or 1)
+                cols = dict(main.get("columns") or {})
+                answer_cols = {int(cols[role]) for role in answer_roles if cols.get(role)}
+                ws = workbook[main_sheet]
+                header_iter = ws.iter_rows(min_row=header_row, max_row=header_row, values_only=True)
+                header_values = next(iter(header_iter), ())
+                for col_no, header_value in enumerate(header_values, start=1):
+                    header_role = sheet_structure._HEADER_ALIASES.get(
+                        sheet_structure.normalize_header_text(header_value)
                     )
-            for row in ws.iter_rows(min_row=header_row + 1):
-                for cell in row:
-                    value = str(cell.value or "")
-                    if not value:
-                        continue
-                    if int(getattr(cell, "column", 0) or 0) in answer_cols and re.search(
-                        r"[≥≤]|>=|<=|我方将|待补充证据", value
-                    ):
+                    if header_role in answer_roles:
+                        answer_cols.add(col_no)
+                for merged in list(ws.merged_cells.ranges):
+                    if merged.max_col - merged.min_col + 1 >= 3:
                         anomalies.append(
                             anomaly(
                                 "DEVIATION_INEQUALITY_REMAINING",
-                                target_id=f"{ws.title}!{cell.coordinate}",
-                                evidence=f"Excel 单元格含未清洗表述：{value[:60]}",
+                                target_id=f"{ws.title}!{merged.coord}",
+                                evidence=f"主表存在跨 {merged.max_col - merged.min_col + 1} 列合并分组标题横幅行",
                             )
                         )
-                    if "|" in value or re.search(r"REQ-|ROW-|GAP-", value):
-                        anomalies.append(
-                            anomaly(
-                                "INTERNAL_ID_LEAK",
-                                target_id=f"{ws.title}!{cell.coordinate}",
-                                evidence=f"Excel 单元格残留管道符或内部 ID：{value[:60]}",
+                for row in ws.iter_rows(min_row=header_row + 1):
+                    for cell in row:
+                        value = str(cell.value or "")
+                        if not value:
+                            continue
+                        if int(getattr(cell, "column", 0) or 0) in answer_cols and re.search(
+                            r"[≥≤]|>=|<=|我方将|待补充证据", value
+                        ):
+                            anomalies.append(
+                                anomaly(
+                                    "DEVIATION_INEQUALITY_REMAINING",
+                                    target_id=f"{ws.title}!{cell.coordinate}",
+                                    evidence=f"Excel 单元格含未清洗表述：{value[:60]}",
+                                )
                             )
+                        if "|" in value or re.search(r"REQ-|ROW-|GAP-", value):
+                            anomalies.append(
+                                anomaly(
+                                    "INTERNAL_ID_LEAK",
+                                    target_id=f"{ws.title}!{cell.coordinate}",
+                                    evidence=f"Excel 单元格残留管道符或内部 ID：{value[:60]}",
+                                )
+                            )
+                        if str(cell.value).startswith("=") and re.search(r"COUNTIF|SUMPRODUCT", value):
+                            actions.append(
+                                {
+                                    "actor": "human",
+                                    "command": "tw deviation verify --file <偏离表.xlsx>",
+                                    "reason": "发现核对公式但缺少清单结构，请修复工作簿后重新核验",
+                                }
+                            )
+                tender_col = int(cols.get("tender_spec") or 0)
+                bid_col = int(cols.get("bid_spec") or 0)
+                audit = collect_main_row_validity(
+                    ws,
+                    header_row=header_row,
+                    tender_col=tender_col,
+                    bid_col=bid_col,
+                    is_response_ok=_is_substantive_deviation_response,
+                )
+                main["data_row_count"] = audit["data_row_count"]
+                main["valid_row_count"] = audit["valid_row_count"]
+                total_data_rows += int(audit["data_row_count"])
+                total_valid_rows += int(audit["valid_row_count"])
+                if audit["valid_row_count"] == 0:
+                    anomalies.append(
+                        anomaly(
+                            "DEVIATION_FILE_NO_SUBSTANTIVE_ROWS",
+                            severity="blocking",
+                            auto_fixable=False,
+                            target_id=f"{main_sheet}:{header_row}",
+                            evidence=(
+                                f"偏离主表「{main_sheet}」第 {header_row} 行表头下方候选数据行 {audit['data_row_count']} 行中，"
+                                f"有效实质应答行数为 0（招标锚点缺失/无效 {audit['missing_anchor_count']} 行，投标应答非实质 "
+                                f"{audit['weak_response_count']} 行；纯序号/数字、仅“无偏离/满足/符合/是/OK”判定词、占位词、"
+                                f"公式及 Excel 错误值均不计入有效应答）。示例：{'；'.join(audit['invalid_samples']) or '无数据行'}"
+                            ),
                         )
-                    if str(cell.value).startswith("=") and re.search(r"COUNTIF|SUMPRODUCT", value):
-                        actions.append(
-                            {
-                                "actor": "human",
-                                "command": "tw deviation verify --file <偏离表.xlsx>",
-                                "reason": "发现核对公式但缺少清单结构，请修复工作簿后重新核验",
-                            }
-                        )
+                    )
+                    draft_kind = str(main.get("domain") or "")
+                    if draft_kind not in {"technical", "commercial"}:
+                        draft_kind = domain if domain in {"technical", "commercial"} else "technical"
+                    actions.append(
+                        {
+                            "actor": "agent",
+                            "command": f"tw deviation draft --kind {draft_kind} --resume",
+                            "reason": (
+                                f"在主表「{main_sheet}」投标应答列补齐对应招标要求列的实质参数与响应内容后重新导出，"
+                                "再执行 deviation verify --file 核验"
+                            ),
+                        }
+                    )
+            bound.update(
+                main_sheets=mains,
+                main_data_row_count=total_data_rows,
+                main_valid_row_count=total_valid_rows,
+            )
             check_name = next(iter(bound.get("evidence_sheets") or []), None)
             if markers and check_name is None:
                 for marker in markers:
@@ -1431,47 +1558,13 @@ class WorkbenchVerifyService:
                                 evidence="Sheet 2 缺少 # 条款佐证核对项",
                             )
                         )
-            tender_col = int(bound.get("tender_spec_col") or cols.get("tender_spec") or 0)
-            bid_col = int(bound.get("bid_spec_col") or cols.get("bid_spec") or 0)
-            audit = collect_main_row_validity(
-                ws,
-                header_row=header_row,
-                tender_col=tender_col,
-                bid_col=bid_col,
-                is_response_ok=_is_substantive_deviation_response,
-            )
-            bound.update(main_data_row_count=audit["data_row_count"], main_valid_row_count=audit["valid_row_count"])
-            if audit["valid_row_count"] == 0:
-                anomalies.append(
-                    anomaly(
-                        "DEVIATION_FILE_NO_SUBSTANTIVE_ROWS",
-                        severity="blocking",
-                        auto_fixable=False,
-                        target_id=f"{main_sheet}:{header_row}",
-                        evidence=(
-                            f"偏离主表「{main_sheet}」第 {header_row} 行表头下方候选数据行 {audit['data_row_count']} 行中，"
-                            f"有效实质应答行数为 0（招标锚点缺失/无效 {audit['missing_anchor_count']} 行，投标应答非实质 "
-                            f"{audit['weak_response_count']} 行；纯序号/数字、仅“无偏离/满足/符合/是/OK”判定词、占位词、"
-                            f"公式及 Excel 错误值均不计入有效应答）。示例：{'；'.join(audit['invalid_samples']) or '无数据行'}"
-                        ),
-                    )
-                )
-                draft_kind = domain if domain in {"technical", "commercial"} else "technical"
-                actions.append(
-                    {
-                        "actor": "agent",
-                        "command": f"tw deviation draft --kind {draft_kind} --resume",
-                        "reason": (
-                            f"在主表「{main_sheet}」投标应答列补齐对应招标要求列的实质参数与响应内容后重新导出，"
-                            "再执行 deviation verify --file 核验"
-                        ),
-                    }
-                )
         except Exception as exc:
+            failed_sheet = str(bound.get("main_sheet") or "") or None
             bound.update(
                 main_sheet=None,
                 main_header_row=None,
                 main_columns={},
+                main_sheets=[],
                 evidence_sheets=[],
                 main_data_row_count=None,
                 main_valid_row_count=None,
@@ -1479,7 +1572,7 @@ class WorkbenchVerifyService:
             anomalies.append(
                 anomaly(
                     "OFFICE_SCHEMA_ERROR",
-                    target_id=main_sheet or None,
+                    target_id=failed_sheet,
                     evidence=f"主表文件检查执行失败：{type(exc).__name__}",
                 )
             )

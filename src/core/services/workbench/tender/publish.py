@@ -5,6 +5,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
+from core.errors import InvalidInputError
 from core.grounding.anchor_verifier import compact
 from core.models import ActorContext, Scope
 from core.services.workbench.common import (
@@ -703,6 +704,97 @@ class _TenderPublishMixin(_TenderBase):
         )
         return receipt, row_publish_started
 
+    def _merge_plan(
+        self,
+        conn: Any,
+        scope: Scope,
+        source_doc_id: str,
+        prepared_requirements: Sequence[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Plan merge-mode publication: keep other-source current rows, replace same-source rows, dedupe quotes."""
+        src_key_row = conn.execute(
+            "SELECT source_key FROM sources WHERE project_id=? AND lot_id=? AND source_doc_id=? "
+            "ORDER BY version DESC LIMIT 1",
+            (scope.project_id, scope.lot_id, source_doc_id),
+        ).fetchone()
+        current_key = str(src_key_row["source_key"] or "") if src_key_row is not None else ""
+        rows = conn.execute(
+            "SELECT r.req_id,r.revision,r.source_quote,r.source_doc_id,r.source_version,"
+            "COALESCE(s.source_key,'') AS source_key "
+            "FROM v11_requirements r LEFT JOIN sources s ON s.project_id=r.project_id "
+            "AND s.lot_id=r.lot_id AND s.source_doc_id=r.source_doc_id AND s.version=r.source_version "
+            "WHERE r.project_id=? AND r.lot_id=? AND r.is_current=1 ORDER BY r.req_id",
+            (scope.project_id, scope.lot_id),
+        ).fetchall()
+        same = [
+            r
+            for r in rows
+            if str(r["source_doc_id"]) == source_doc_id
+            or (current_key and str(r["source_key"] or "") == current_key)
+        ]
+        same_ids = {str(r["req_id"]) for r in same}
+        other = [r for r in rows if str(r["req_id"]) not in same_ids]
+        other_quotes = {compact(str(r["source_quote"] or "")): str(r["req_id"]) for r in other}
+        same_by_quote = {compact(str(r["source_quote"] or "")): str(r["req_id"]) for r in same}
+        all_ids = {
+            str(r["req_id"])
+            for r in conn.execute(
+                "SELECT DISTINCT req_id FROM v11_requirements WHERE project_id=? AND lot_id=?",
+                (scope.project_id, scope.lot_id),
+            ).fetchall()
+        }
+        max_num = max(
+            [int(m.group(1)) for rid in all_ids if (m := re.fullmatch(r"REQ-(\d+)", rid))] or [0]
+        )
+        items: list[dict[str, Any]] = []
+        added: list[str] = []
+        updated: list[str] = []
+        seen_quotes: set[str] = set()
+        used_new_ids: set[str] = set()
+        for raw in prepared_requirements:
+            item = dict(raw)
+            q = compact(str(item.get("source_quote_text") or ""))
+            if q in seen_quotes:
+                continue
+            seen_quotes.add(q)
+            if q in other_quotes:
+                continue
+            if q in same_by_quote:
+                item["req_id"] = same_by_quote[q]
+                item["_merge_change_kind"] = "modified"
+                if item["req_id"] not in updated:
+                    updated.append(item["req_id"])
+            else:
+                candidate = str(item.get("req_id") or "")
+                if not candidate or candidate in all_ids or candidate in used_new_ids:
+                    while True:
+                        max_num += 1
+                        candidate = f"REQ-{max_num:03d}"
+                        if candidate not in all_ids and candidate not in used_new_ids:
+                            break
+                item["req_id"] = candidate
+                item["_merge_change_kind"] = "added"
+                if candidate not in added:
+                    added.append(candidate)
+                all_ids.add(candidate)
+                used_new_ids.add(candidate)
+            items.append(item)
+        new_quotes = {
+            compact(str(it.get("source_quote_text") or ""))
+            for it in prepared_requirements
+            if compact(str(it.get("source_quote_text") or "")) not in other_quotes
+        }
+        removed = [str(r["req_id"]) for r in same if compact(str(r["source_quote"] or "")) not in new_quotes]
+        kept = [str(r["req_id"]) for r in other]
+        return {
+            "items": items,
+            "added_req_ids": added,
+            "updated_req_ids": updated,
+            "kept_req_ids": kept,
+            "removed_req_ids": removed,
+            "same_req_ids": sorted(same_ids),
+        }
+
     def _publish_procurement_tx(
         self,
         conn: Any,
@@ -739,8 +831,26 @@ class _TenderPublishMixin(_TenderBase):
         publication_committed: Callable[[], bool],
         telemetry: Mapping[str, Any] | None = None,
         manage_transaction: bool = True,
+        merge_mode: str = "replace",
+        merge_summary: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], float]:
         pending_warnings = list(pending_warnings)
+        merge_mode = str(merge_mode or "replace").strip().lower()
+        if merge_mode not in {"replace", "merge"}:
+            raise InvalidInputError("merge_mode 仅支持 replace / merge", field="merge_mode")
+        merge_plan = (
+            self._merge_plan(conn, scope, source_doc_id, prepared_requirements)
+            if merge_mode == "merge"
+            else None
+        )
+        old_current_ids = [
+            str(r["req_id"])
+            for r in conn.execute(
+                "SELECT req_id FROM v11_requirements WHERE project_id=? AND lot_id=? AND is_current=1 ORDER BY req_id",
+                (scope.project_id, scope.lot_id),
+            ).fetchall()
+        ]
+        insert_items = list(merge_plan["items"]) if merge_plan is not None else list(prepared_requirements)
         detected_anomaly = _detect_separated_tech_spec(list(chapters or []), prepared_requirements, parsed.units)
         anomaly_views: list[dict[str, Any]] = []
         if detected_anomaly:
@@ -788,11 +898,23 @@ class _TenderPublishMixin(_TenderBase):
                 "sha256": companion_sha,
             }
 
-        conn.execute(
-            "UPDATE v11_requirements SET is_current=0 WHERE project_id=? AND lot_id=?", (scope.project_id, scope.lot_id)
-        )
+        if merge_plan is not None:
+            same_ids = list(merge_plan.get("same_req_ids") or [])
+            if same_ids:
+                placeholders = ",".join("?" for _ in same_ids)
+                conn.execute(
+                    f"UPDATE v11_requirements SET is_current=0 WHERE project_id=? AND lot_id=? "
+                    f"AND is_current=1 AND req_id IN ({placeholders})",
+                    (scope.project_id, scope.lot_id, *same_ids),
+                )
+        else:
+            conn.execute(
+                "UPDATE v11_requirements SET is_current=0 WHERE project_id=? AND lot_id=?",
+                (scope.project_id, scope.lot_id),
+            )
         row_publish_started = time.monotonic()
-        for item in prepared_requirements:
+        inserted_req_ids: list[str] = []
+        for item in insert_items:
             is_comp_item = bool(item.get("is_companion") and companion is not None)
             item_src_doc_id = companion_id if is_comp_item else source_doc_id
             item_src_ver = 1 if is_comp_item else source_version
@@ -833,7 +955,8 @@ class _TenderPublishMixin(_TenderBase):
                     item["source_quote_text"],
                     str(item["ai_score"]) if item["ai_score"] is not None else None,
                     item["has_title"],
-                    "unchanged" if kind == "procurement" else "modified",
+                    str(item.get("_merge_change_kind")) if merge_plan is not None and item.get("_merge_change_kind")
+                    else ("unchanged" if kind == "procurement" else "modified"),
                     1,
                     json_dump(item["body"]),
                     actor.operator,
@@ -848,6 +971,7 @@ class _TenderPublishMixin(_TenderBase):
                     item["domain_needs_review"],
                 ),
             )
+            inserted_req_ids.append(req_id)
             conn.execute(
                 """INSERT INTO tender_requirement_locators(
                        project_id,lot_id,req_id,revision,locator_json)
@@ -876,6 +1000,25 @@ class _TenderPublishMixin(_TenderBase):
                     now,
                 ),
             )
+        if merge_plan is not None:
+            summary_payload = {
+                "merge_mode": "merge",
+                "added_req_ids": list(merge_plan.get("added_req_ids") or []),
+                "updated_req_ids": list(merge_plan.get("updated_req_ids") or []),
+                "kept_req_ids": list(merge_plan.get("kept_req_ids") or []),
+                "removed_req_ids": list(merge_plan.get("removed_req_ids") or []),
+            }
+        else:
+            summary_payload = {
+                "merge_mode": "replace",
+                "added_req_ids": list(dict.fromkeys(inserted_req_ids)),
+                "updated_req_ids": [],
+                "kept_req_ids": [],
+                "removed_req_ids": [rid for rid in old_current_ids if rid not in set(inserted_req_ids)],
+            }
+        if merge_summary is not None:
+            merge_summary.clear()
+            merge_summary.update(summary_payload)
         self._sync_vendor_assignments(conn, scope)
         self._sync_deviation_requirements(conn, scope, actor)
         self._seed_modules(conn, scope, actor)
@@ -997,6 +1140,8 @@ class _TenderPublishMixin(_TenderBase):
             task_result["companion_source_ref"] = companion_ref
         if anomaly_views:
             task_result["anomalies"] = list(anomaly_views)
+        if merge_mode == "merge":
+            task_result["merge"] = dict(summary_payload)
         receipt = self.repo.create_task(
             conn,
             scope,

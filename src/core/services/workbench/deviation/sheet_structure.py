@@ -106,10 +106,29 @@ def _blocking(evidence: str, target_id: str | None = None) -> dict[str, Any]:
     return item
 
 
-def _result(ok: bool, main: Any, evidence_sheets: Any, anomalies: Any, actions: Any) -> dict[str, Any]:
+def _result(
+    ok: bool,
+    main: Any,
+    evidence_sheets: Any,
+    anomalies: Any,
+    actions: Any,
+    *,
+    mains: Any = None,
+) -> dict[str, Any]:
     sheet, row = (main["sheet"], main["header_row"]) if main else (None, None)
     cols = dict(main["roles"]) if main else {}
     item = dict(ok=ok, main_sheet=sheet, main_header_row=row, main_columns=cols)
+    main_list = list(mains) if mains is not None else ([main] if main else [])
+    item["main_sheets"] = [
+        {
+            "sheet": m["sheet"],
+            "domain": m.get("domain"),
+            "header_row": m["header_row"],
+            "columns": dict(m["roles"]),
+            "row_norms": list(m.get("row_norms") or []),
+        }
+        for m in main_list
+    ]
     item.update(evidence_sheets=list(evidence_sheets or []), anomalies=list(anomalies), actions=list(actions))
     return item
 
@@ -181,6 +200,52 @@ def _has_key_data_row(ws: Any, header_row: int, header_norm: dict[int, str], ten
     return False
 
 
+_TECH_DOMAIN_WORDS = (
+    "技术", "参数", "性能", "配置", "规格", "指标", "型号", "端口", "交换", "带宽", "吞吐",
+    "设备", "硬件", "软件", "功能", "兼容", "检测", "服务器", "存储", "防火墙", "路由", "时延",
+)
+_COMMERCIAL_DOMAIN_WORDS = (
+    "商务", "付款", "支付", "合同", "报价", "价格", "发票", "税", "保证金", "履约", "交货",
+    "工期", "质保", "培训", "验收", "知识产权", "保密", "违约", "争议", "资格", "资质",
+    "认证", "财务", "信用", "联合体", "投标人须知",
+)
+
+
+def _title_domain_hint(title: str) -> str | None:
+    norm = normalize_header_text(title)
+    has_tech = "技术" in norm
+    has_biz = "商务" in norm or "资格" in norm or "资信" in norm
+    if has_tech and not has_biz:
+        return "technical"
+    if has_biz and not has_tech:
+        return "commercial"
+    return None
+
+
+def _infer_main_domain(title: str, ws: Any, header_row: int, roles: Mapping[str, Any]) -> str | None:
+    hint = _title_domain_hint(title)
+    if hint is not None:
+        return hint
+    tender_col = int(roles.get("tender_spec") or 0)
+    if tender_col < 1:
+        return None
+    tech = biz = 0
+    for row_index, row in enumerate(_bounded_rows(ws, header_row + 60), start=1):
+        if row_index <= header_row:
+            continue
+        value = row[tender_col - 1] if tender_col <= len(row) else None
+        text = normalize_header_text(value)
+        if not text:
+            continue
+        tech += sum(1 for word in _TECH_DOMAIN_WORDS if word in text)
+        biz += sum(1 for word in _COMMERCIAL_DOMAIN_WORDS if word in text)
+    if tech > biz:
+        return "technical"
+    if biz > tech:
+        return "commercial"
+    return None
+
+
 def _evaluate_sheet(ws: Any, template_map: Mapping[str, str]) -> dict[str, Any]:
     title = str(getattr(ws, "title", "") or "")
     header: tuple[int, dict[str, list[int]], dict[int, str], list[str]] | None = None
@@ -207,7 +272,14 @@ def _evaluate_sheet(ws: Any, template_map: Mapping[str, str]) -> dict[str, Any]:
         header_row, cols_by_role, header_norm, row_norms = header
         roles = {role: cols[0] for role, cols in cols_by_role.items()}
         if _has_key_data_row(ws, header_row, header_norm, roles["tender_spec"], roles["bid_spec"]):
-            return {"sheet": title, "kind": "main", "header_row": header_row, "roles": roles, "row_norms": row_norms}
+            return {
+                "sheet": title,
+                "kind": "main",
+                "domain": _infer_main_domain(title, ws, header_row, roles),
+                "header_row": header_row,
+                "roles": roles,
+                "row_norms": row_norms,
+            }
         reason = f"第 {header_row} 行表头下方无含招标要求/投标应答内容的数据行（仅表头或空白样式行）"
         return {"sheet": title, "kind": "blocked", "reason": reason}
     if conflict is not None:
@@ -263,23 +335,46 @@ def recognize_main_sheet(workbook: Any, *, template: Any = None, template_loader
     blocked = [item for item in evaluated if item["kind"] == "blocked"]
     evidence_sheets = [item["sheet"] for item in evaluated if item["kind"] == "evidence"]
     if len(mains) >= 2:
-        names = "、".join(f"「{item['sheet']}」" for item in mains)
-        return _fail(
-            f"同一工作簿识别到 {len(mains)} 张候选偏离主表：{names}；只允许一张", _ACT_DUAL, None, evidence_sheets
-        )
+        known = {item.get("domain") for item in mains if item.get("domain") in {"technical", "commercial"}}
+        missing_domains = [d for d in ("technical", "commercial") if d not in known]
+        if len(mains) == 2 and len(missing_domains) == 1:
+            for item in mains:
+                if not item.get("domain"):
+                    item["domain"] = missing_domains[0]
+                    break
+        elif len(mains) == 2 and not known:
+            # 仅当表名与列内容都无法判别时才按常见顺序兜底；表种提示优先，交换表顺序仍按表种绑定。
+            mains[0]["domain"] = "technical"
+            mains[1]["domain"] = "commercial"
+        domains = [item.get("domain") for item in mains]
+        if len(mains) > 2 or len(set(domains)) != len(mains) or set(domains) != {"technical", "commercial"}:
+            names = "、".join(f"「{item['sheet']}」({item.get('domain') or '未知'})" for item in mains)
+            return _fail(
+                f"同一工作簿识别到 {len(mains)} 张候选偏离主表：{names}；同一表种只允许一张，技术+商务双主表除外",
+                _ACT_DUAL,
+                None,
+                evidence_sheets,
+            )
     if mains:
-        main = mains[0]
         if blocked:
             extra = blocked[0]
-            extra_msg = f"除主表「{main['sheet']}」外，「{extra['sheet']}」也呈偏离表表头但结构无效：{extra['reason']}"
+            names = "、".join(f"「{item['sheet']}」" for item in mains)
+            extra_msg = f"除偏离主表{names}外，「{extra['sheet']}」也呈偏离表表头但结构无效：{extra['reason']}"
             return _fail(extra_msg, _ACT_EXTRA, str(extra["sheet"]), evidence_sheets)
-        missing = _missing_template_requirements(required, main)
-        if missing:
+        missing_by: list[tuple[dict[str, Any], list[str]]] = []
+        for item in mains:
+            missing = _missing_template_requirements(required, item)
+            if missing:
+                missing_by.append((item, missing))
+        if missing_by:
+            main_missing, missing = missing_by[0]
             missing_msg = (
-                f"活动模板必备列缺失：{'、'.join(missing)}（主表「{main['sheet']}」第 {main['header_row']} 行表头）"
+                f"活动模板必备列缺失：{'、'.join(missing)}"
+                f"（主表「{main_missing['sheet']}」第 {main_missing['header_row']} 行表头）"
             )
-            return _fail(missing_msg, _ACT_MISSING, str(main["sheet"]), evidence_sheets)
-        return _result(True, main, evidence_sheets, [], [])
+            return _fail(missing_msg, _ACT_MISSING, str(main_missing["sheet"]), evidence_sheets)
+        primary = next((item for item in mains if item.get("domain") == "technical"), mains[0])
+        return _result(True, primary, evidence_sheets, [], [], mains=mains)
     if blocked:
         blocked_anomalies = [
             _blocking(f"工作表「{item['sheet']}」表头无效：{item['reason']}", str(item["sheet"])) for item in blocked
