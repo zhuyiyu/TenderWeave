@@ -9,9 +9,41 @@ from .risk import _DeviationBase, _FLAG_VERDICT, _build_rich_spans, _match_statu
 
 _IMPORT_PENDING_MARK_RE = re.compile(r"待补|待核实|待提供|缺证|暂缺|未提供|未体现")
 _QTY_UNIT_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(Tbps|Gbps|Mbps|IOPS|Mpps|TB|GB|MB|PB|GE|ms|μs|KW|MW|kW|W|V|A|GHz|MHz|Hz|核|路|口|端口|台|套|年|个月|天|小时|%)(?![A-Za-z])",
+    r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(Tbps|Gbps|Mbps|IOPS|Mpps|TB|GB|MB|PB|GE|ms|μs|us|KW|MW|kW|GHz|MHz|Hz|W|V|A|核|路|口|端口|台|套|年|个月|天|小时|%|s)(?![A-Za-z])",
     re.I,
 )
+_UNIT_DIM_FACTOR: dict[str, tuple[str, float]] = {
+    "mb": ("cap", 1.0), "gb": ("cap", 1024.0), "tb": ("cap", 1024.0 ** 2), "pb": ("cap", 1024.0 ** 3),
+    "mbps": ("rate", 1.0), "gbps": ("rate", 1000.0), "tbps": ("rate", 1000.0 ** 2),
+    "μs": ("time", 0.001), "us": ("time", 0.001), "ms": ("time", 1.0), "s": ("time", 1000.0),
+    "w": ("power", 1.0), "kw": ("power", 1000.0), "mw": ("power", 1000.0 ** 2),
+    "hz": ("freq", 1.0), "mhz": ("freq", 1000.0 ** 2), "ghz": ("freq", 1000.0 ** 3),
+}
+_BARE_MODEL_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]{2,6}[-_]?\d{3,}[A-Za-z0-9]*)(?![A-Za-z0-9_])")
+_LABEL_MODEL_RE = re.compile(r"(?:产品型号|设备型号|规格型号|型号|model)\s*[:：为]?\s*([A-Za-z0-9][A-Za-z0-9._\-]{1,30})", re.I)
+_STD_PREFIXES = frozenset({"gb", "gbt", "iso", "iec", "ieee", "itu", "rfc", "ansi"})
+
+
+def _canon_quantities(text: str) -> list[tuple[float, str, str]]:
+    out: list[tuple[float, str, str]] = []
+    for val, unit, op in _quantities(text):
+        dim, factor = _UNIT_DIM_FACTOR.get(unit.casefold(), (unit.casefold(), 1.0))
+        out.append((val * factor, dim, op))
+    return out
+
+
+def _model_codes(text: str) -> set[str]:
+    codes: set[str] = set()
+    raw_tokens = [m.group(1) for m in _LABEL_MODEL_RE.finditer(str(text or ""))]
+    raw_tokens += [m.group(1) for m in _BARE_MODEL_RE.finditer(str(text or ""))]
+    for tok in raw_tokens:
+        letters = re.match(r"[A-Za-z]+", tok)
+        if letters and letters.group(0).casefold() in _STD_PREFIXES:
+            continue
+        code = re.sub(r"[\s_\-]", "", tok).casefold()
+        if code:
+            codes.add(code)
+    return codes
 _STD_IMPORT_HEADERS = frozenset({
     "序号", "项次", "招标条款路径与标记", "招标要求", "我方应答", "投标响应", "投标规格", "招标规格",
     "偏离情况", "偏离说明", "投标文件章节及条款号",
@@ -73,12 +105,12 @@ def _quantities(text: str) -> list[tuple[float, str, str]]:
 
 
 def _response_evidence_conflict(new_text: str, evidence_texts: list[str], evidence_models: list[str]) -> bool:
-    ev_by_unit: dict[str, list[tuple[float, str]]] = {}
+    ev_by_dim: dict[str, list[tuple[float, str]]] = {}
     for text in evidence_texts:
-        for val, unit, op in _quantities(text):
-            ev_by_unit.setdefault(unit, []).append((val, op))
-    for val, unit, _op in _quantities(new_text):
-        evs = ev_by_unit.get(unit)
+        for val, dim, op in _canon_quantities(text):
+            ev_by_dim.setdefault(dim, []).append((val, op))
+    for val, dim, _op in _canon_quantities(new_text):
+        evs = ev_by_dim.get(dim)
         if not evs:
             continue
         ok = any(
@@ -89,13 +121,8 @@ def _response_evidence_conflict(new_text: str, evidence_texts: list[str], eviden
         )
         if not ok:
             return True
-    if evidence_models:
-        m = re.search(r"(?:产品型号|设备型号|规格型号|型号|model)\s*[:：为]?\s*([A-Za-z0-9][A-Za-z0-9._\-]{1,30})", new_text, re.I)
-        if m:
-            code = re.sub(r"[\s_\-]", "", m.group(1)).casefold()
-            if all(re.sub(r"[\s_\-]", "", em).casefold() != code for em in evidence_models):
-                return True
-    return False
+    ev_model_codes = {re.sub(r"[\s_\-]", "", str(em)).casefold() for em in evidence_models if str(em or "").strip()}
+    return bool(ev_model_codes and (_model_codes(new_text) - ev_model_codes))
 
 
 def col_fallback(headers: list[str], *tokens: str, exclude: tuple[str, ...] = (), avoid: Any = ()) -> int | None:
@@ -802,6 +829,31 @@ class _DeviationImportEditedMixin(_DeviationBase):
                     if not any((req_text, clause_text, tender_text, bid_text)):
                         continue
                     matched = pick(by_req.get(req_text, [])) if req_text else None
+                    if matched is not None and req_text:
+                        mc_body = json_load(matched["body_json"], {}) or {}
+                        mc_quote = str(matched["source_quote"] or mc_body.get("requirement_text") or "")
+                        mc_dom = str(matched["current_domain"] or mc_body.get("domain") or "")
+                        dom_bad = bool(hint and mc_dom and mc_dom != hint)
+                        txt_bad = bool(tender_text and mc_quote and _quote_conflict(tender_text, mc_quote))
+                        if dom_bad or txt_bad:
+                            dom_zh = {"technical": "技术", "commercial": "商务"}.get(mc_dom, mc_dom or "未标注")
+                            um = (
+                                f"第 {excel_row_no} 行填写了需求编号 {req_text}，但该行招标原文“{tender_text[:24]}”或所属表领域"
+                                f"与该编号对应的台账条款（原文“{mc_quote[:24]}”，领域：{dom_zh}）不一致，已拦截防止错行覆盖；"
+                                "本次没有修改也没有锁定该编号对应的条款，请核对需求编号与招标原文是否对应后再导入。"
+                            )
+                            result["errors"].append({
+                                "code": "DEVIATION_REQ_ID_CONFLICT",
+                                "severity": "error",
+                                "excel_row": excel_row_no,
+                                "req_id": req_text,
+                                "target_row_id": str(matched["row_id"]),
+                                "conflict_kind": "domain_and_quote_mismatch" if (dom_bad and txt_bad) else ("domain_mismatch" if dom_bad else "quote_mismatch"),
+                                "user_message": um,
+                                "message": um,
+                            })
+                            result["unmatched_rows"] += 1
+                            continue
                     qh = quote_hash(tender_text) if tender_text else ""
                     if matched is None and (tender_text or clause_text):
                         cl = norm(clause_text)
@@ -941,9 +993,14 @@ class _DeviationImportEditedMixin(_DeviationBase):
                 pending_red = bool(red_texts) and any(_IMPORT_PENDING_MARK_RE.search(t) for t in red_texts)
                 pending_text = response_changed and bool(_IMPORT_PENDING_MARK_RE.search(new_response))
                 num_conflict = response_changed and bool(active_ev) and _response_evidence_conflict(new_response, ev_texts, ev_models)
+                why_red = (
+                    "修改后的数值、单位或型号与现有原厂证据不一致（已按同量纲换算核对）" if num_conflict
+                    else "修改后的内容仍标有待补说明" if (pending_red or pending_text)
+                    else ""
+                )
                 force_red_msg = (
-                    "修改后的数值/内容与现有原厂证据不一致或仍标有待补，已保留你的修改并维持红字待核；"
-                    "请核对参数数值、单位与型号，或补充对应原厂证明后再解除待核。"
+                    f"{why_red}，已保留你的修改并维持红字待核，不会转为无偏离黑字；"
+                    "请核对参数数值、单位与型号是否和原厂证明一致，或补充对应原厂证明后再解除待核。"
                     if (pending_red or pending_text or num_conflict) else ""
                 )
                 if response_cleared:

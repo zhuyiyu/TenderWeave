@@ -186,9 +186,15 @@ def _price_review_user_message(text: str) -> str | None:
     return None
 
 
+_MUST_OBLIGATION_KEEP_RE = re.compile(
+    r"[★▲]|(?:^|[\s|｜])[*＊](?=\S)|必须|应当|签章|盖章|原件|否则|无效|废标|否决|不得|不少于|不低于|至少"
+    r"|须(?:提供|提交|出具|满足|保证|具备|完成|确保|按照|签署)"
+)
+
+
 def _is_noise_table_row(text: str, cells: Sequence[str] | None, section_path: str = "") -> bool:
     raw = str(text or "").strip()
-    if _PRICE_HARD_KEEP_RE.search(raw):
+    if _PRICE_HARD_KEEP_RE.search(raw) or _MUST_OBLIGATION_KEEP_RE.search(raw):
         return False
     compact = re.sub(r"\s+", "", raw)
     if _PRICE_FORMAT_ONLY_RE.search(compact):

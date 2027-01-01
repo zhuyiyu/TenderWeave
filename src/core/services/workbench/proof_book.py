@@ -786,6 +786,97 @@ _MODEL_CODE_RE = re.compile(r"\b(?=[A-Za-z])[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)+\
 def _norm_model_code(text: str) -> str:
     return re.sub(r"[\s\-_()（）]+", "", text).casefold()
 
+
+_PROOF_QTY_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(Tbps|Gbps|Mbps|IOPS|Mpps|TB|GB|MB|PB|GE|ms|μs|us|KW|MW|kW|GHz|MHz|Hz|W|V|A|核|路|口|端口|台|套|年|个月|天|小时|%|s)(?![A-Za-z])",
+    re.I,
+)
+_PROOF_QTY_FACTOR: dict[str, tuple[str, float]] = {
+    "mb": ("cap", 1.0), "gb": ("cap", 1024.0), "tb": ("cap", 1024.0 ** 2), "pb": ("cap", 1024.0 ** 3),
+    "mbps": ("rate", 1.0), "gbps": ("rate", 1000.0), "tbps": ("rate", 1000.0 ** 2),
+    "μs": ("time", 0.001), "us": ("time", 0.001), "ms": ("time", 1.0), "s": ("time", 1000.0),
+    "w": ("power", 1.0), "kw": ("power", 1000.0), "mw": ("power", 1000.0 ** 2),
+    "hz": ("freq", 1.0), "mhz": ("freq", 1000.0 ** 2), "ghz": ("freq", 1000.0 ** 3),
+}
+_PROOF_BARE_MODEL_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]{2,6}[-_]?\d{3,}[A-Za-z0-9]*)(?![A-Za-z0-9_])")
+_PROOF_LABEL_MODEL_RE = re.compile(r"(?:产品型号|设备型号|规格型号|型号|model)\s*[:：为]?\s*([A-Za-z0-9][A-Za-z0-9._\-]{1,30})", re.I)
+_PROOF_STD_PREFIXES = frozenset({"gb", "gbt", "iso", "iec", "ieee", "itu", "rfc", "ansi"})
+
+
+def _proof_quantities(text: str) -> list[tuple[float, str, str, str]]:
+    out: list[tuple[float, str, str, str]] = []
+    raw = str(text or "")
+    for m in _PROOF_QTY_RE.finditer(raw):
+        prefix = raw[max(0, m.start() - 5):m.start()]
+        op = "min" if re.search(r"[≥>]|至少|不低于|不少于|以上", prefix) else (
+            "max" if re.search(r"[≤<]|至多|不超过|不高于|以内|最高", prefix) else "eq"
+        )
+        unit = m.group(2).casefold()
+        dim, factor = _PROOF_QTY_FACTOR.get(unit, (unit, 1.0))
+        out.append((float(m.group(1)) * factor, dim, op, m.group(0).strip()))
+    return out
+
+
+def _proof_model_pairs(text: str) -> list[tuple[str, str]]:
+    raw_tokens = [m.group(1) for m in _PROOF_LABEL_MODEL_RE.finditer(str(text or ""))]
+    raw_tokens += [m.group(1) for m in _PROOF_BARE_MODEL_RE.finditer(str(text or ""))]
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        letters = re.match(r"[A-Za-z]+", tok)
+        if letters and letters.group(0).casefold() in _PROOF_STD_PREFIXES:
+            continue
+        code = _norm_model_code(tok)
+        if code and code not in seen:
+            seen.add(code)
+            out.append((tok, code))
+    return out
+
+
+def _response_evidence_verdict(response: str, target_model: str, evidence_texts: Sequence[str]) -> tuple[str, str, str]:
+    """Check user response numeric/unit/model claims against matched evidence pages before verified."""
+    resp = str(response or "").strip()
+    if not resp or _response_pending(resp) or _response_optional(resp):
+        return "", "", ""
+    t_code = _norm_model_code(target_model)
+    ev_codes = {code for txt in evidence_texts for _disp, code in _proof_model_pairs(txt)}
+    for disp, code in _proof_model_pairs(resp):
+        if code != t_code and code not in ev_codes:
+            um = (
+                f"你填写的应答中型号（{disp}）与本次拟投型号及所引原厂资料页的型号（{target_model}）不一致，"
+                "不能用其他型号的资料证明这项指标，本次暂不作已举证；"
+                f"请核对并改为 {target_model} 的真实应答，或补充 {disp} 对应的原厂证明材料后重新生成。"
+            )
+            reason = f"应答填写型号 {disp} 与拟投型号及证据页型号 {target_model} 不一致，未通过一致性核验"
+            return um, reason, "model_mismatch"
+    ev_by_dim: dict[str, list[tuple[float, str, str]]] = {}
+    for txt in evidence_texts:
+        for val, dim, op, disp in _proof_quantities(txt):
+            ev_by_dim.setdefault(dim, []).append((val, op, disp))
+    for val, dim, _op, disp in _proof_quantities(resp):
+        evs = ev_by_dim.get(dim)
+        if not evs:
+            um = (
+                f"你填写的应答数值/量纲（{disp}）在命中的原厂资料页证据中没有对应量纲参数可核实，不能标为已举证；"
+                "请核对应答中的数值与单位是否写自这份原厂资料，或补充包含该指标数值的原厂证明页后重新生成。"
+            )
+            return um, f"应答数值量纲 {disp} 未在所引原厂证据页中找到对应参数依据", "missing"
+        ok = any(
+            (ev_op == "min" and val >= ev_val - 1e-9)
+            or (ev_op == "max" and val <= ev_val + 1e-9)
+            or abs(val - ev_val) < 1e-9
+            for ev_val, ev_op, _disp in evs
+        )
+        if not ok:
+            ev_disp = "、".join(list(dict.fromkeys(d for _v, _o, d in evs))[:3])
+            um = (
+                f"你填写的应答数值/量纲（{disp}）与所引原厂资料页证据中的数值（{ev_disp}）不一致，"
+                "不能作为满足依据，本次暂不作已举证；请核对数值与单位换算（如时延单位换算、容量单位换算），"
+                "按原厂资料原文修正应答或补充对应证明后重新生成。"
+            )
+            return um, f"应答数值 {disp} 与原厂证据数值 {ev_disp} 冲突或口径不符", "missing"
+    return "", "", ""
+
 def _model_groups(text: str) -> list[str]:
     return re.findall(r"[A-Za-z0-9]+", text)
 
@@ -1230,8 +1321,22 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
         chosen: list[tuple[dict[str, Any], int, Sequence[Rect4], Sequence[Rect4]]] = []
         uninked_downgrade, page_level_mm, model_ev_missing = False, False, False
         optional_missing = False
+        response_conflict_um = response_conflict_reason = ""
         if kw_hits:
             status, conclusion, resp, chosen = "verified", "已举证（匹配型号实配来源）", str(it["response"]) or "满足（详见下方匹配型号原文红框截图）。", kw_hits[:4]
+            hit_pages = {(int(s["index"]), pno) for s, pno, _r, _i in kw_hits}
+            hit_ev_texts = [
+                "\n".join(" ".join(w.text for w in line) for line in _word_lines(words_by_src[s_idx].get(pno, [])))
+                for s_idx, pno in sorted(hit_pages)
+            ]
+            response_conflict_um, response_conflict_reason, conflict_status = _response_evidence_verdict(
+                str(it["response"] or ""), target_model, hit_ev_texts
+            )
+            if response_conflict_um:
+                status = conflict_status or "missing"
+                conclusion = "待补充"
+                resp = "待补充"
+                chosen = []
         elif series_hits:
             status, conclusion, resp, chosen = "series_max_only", "系列上限说明（非本次实配承诺）", f"系列上限说明（非本次实配承诺）：{it['response'] or '来源仅标注系列支持上限，非本次实际配置参数。'}", series_hits[:3]
         elif page_mm_hits:
@@ -1255,6 +1360,8 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
         if status in {"verified", "series_max_only"} and not shots:
             uninked_downgrade = True
             status, conclusion, resp = "missing", "待补充", "待补充"
+        if response_conflict_reason and status in {"missing", "model_mismatch"}:
+            docx.add_paragraph(f"说明（response_evidence_conflict）：{response_conflict_um}")
         item_model_ev = []
         for src_info, page_no, _shot in shots:
             vd = page_models[int(src_info["index"])][page_no]
@@ -1305,8 +1412,13 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
             entry["reason"] = "来源 value_scope=series_max，仅为系列支持上限而非本次实配承诺" if status == "series_max_only" else "匹配型号且 value_scope=actual 单一来源同页完整命中全部关键词"
             if status == "series_max_only":
                 notices.append(f"{iid} 系列上限说明（非本次实配承诺）：来源仅标注系列上限，不作完全满足结论。")
+        if response_conflict_reason:
+            entry["reason"] = response_conflict_reason
         user_message = ""
-        if optional_missing:
+        if response_conflict_um:
+            user_message = response_conflict_um
+            notices.append(f"{iid} 应答与原厂证据不一致：{user_message}")
+        elif optional_missing:
             user_message = "彩页标明该项为选配，请确认本次报价是否已包含实配。当前未核实到本次实配证据，暂不判为已满足；建议核对报价配置清单，或补充原厂确认的本次实配证明。"
             notices.append(f"{iid} 选配未核实：{user_message}")
         elif status == "missing":

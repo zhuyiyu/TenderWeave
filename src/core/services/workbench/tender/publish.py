@@ -52,14 +52,34 @@ class _TenderPublishMixin(_TenderBase):
     ) -> tuple[list[dict[str, Any]], float]:
         locator_seconds = 0.0
         prepared_requirements: list[dict[str, Any]] = []
+        must_texts = [
+            compact(str(getattr(u, "raw_text", "") or ""))
+            for u in (analysis_units or [])
+            if bool(getattr(u, "must_extract", False)) and str(getattr(u, "raw_text", "") or "").strip()
+        ]
+        must_uids = {
+            str(getattr(u, "unit_id", "") or "")
+            for u in (analysis_units or [])
+            if bool(getattr(u, "must_extract", False)) and getattr(u, "unit_id", None)
+        }
         for count, ai in enumerate(ai_requirements, start=1):
             source_quote_text = (
                 str(ai.source_quote or "") if ai.is_word_structured else str(ai.source_quote or "").strip()
             )
             if len(source_quote_text.strip()) < 4:
                 continue
+            marker_raw = str(getattr(ai, "original_marker", "") or "")
+            qc = compact(source_quote_text)
+            uids = {str(x) for x in (getattr(ai, "unit_ids", None) or [])}
+            must_or_star = (
+                str(getattr(ai, "importance_level", "") or "") == "star_disqualify"
+                or "★" in marker_raw or "★" in source_quote_text
+                or bool(getattr(ai, "must_extract", False))
+                or bool(must_uids and uids & must_uids)
+                or any(mt and (qc in mt or mt in qc) for mt in must_texts)
+            )
             raw_cells = [part.strip() for part in re.split(r"\s*\|\s*|\t+", source_quote_text) if part.strip()]
-            if _is_noise_table_row(source_quote_text, raw_cells, str(ai.section_path or "")):
+            if not must_or_star and _is_noise_table_row(source_quote_text, raw_cells, str(ai.section_path or "")):
                 continue
             req_id = f"REQ-{count:03d}"
             text_title = _strip_page_noise(ai.title or source_quote_text)[:28]
