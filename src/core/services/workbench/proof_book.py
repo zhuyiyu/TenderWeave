@@ -411,6 +411,17 @@ def _visual_segments(words: Sequence[WordBox]) -> list[dict[str, Any]]:
     return segments
 
 
+def _kw_boundaries_ok(text: str, word_starts: set[int], start: int, end: int, norm_kw: str) -> bool:
+    """含数字关键词/实配数值边界：同词内数字/小数点与字母边界严格隔离，跨空白词边界不误伤（200 不命中 1200，8×1GE 不命中 48×1GE）。"""
+    if not any("0" <= ch <= "9" for ch in norm_kw):
+        return True
+    if start > 0 and start not in word_starts:
+        prev = text[start - 1]
+        if prev in "0123456789." or ("0" <= norm_kw[0] <= "9" and "a" <= prev <= "z"):
+            return False
+    return not (end < len(text) and end not in word_starts and text[end] in "0123456789.")
+
+
 def _segment_occurrences(seg: dict[str, Any], norm_kw: str) -> list[dict[str, Any]]:
     if not norm_kw or not seg["norm"]:
         return []
@@ -419,15 +430,17 @@ def _segment_occurrences(seg: dict[str, Any], norm_kw: str) -> list[dict[str, An
     offsets = [0]
     for piece in pieces:
         offsets.append(offsets[-1] + len(piece))
+    word_starts = set(offsets[:-1])
     found: list[dict[str, Any]] = []
     pos = seg["norm"].find(norm_kw)
     while pos >= 0:
         end = pos + len(norm_kw)
-        hit_idxs = [i for i in range(len(words)) if offsets[i] < offsets[i + 1] and offsets[i] < end and offsets[i + 1] > pos]
-        if hit_idxs:
-            hit = [(words[i].x1, words[i].y1, words[i].x2, words[i].y2) for i in hit_idxs]
-            merged = (min(r[0] for r in hit), min(r[1] for r in hit), max(r[2] for r in hit), max(r[3] for r in hit))
-            found.append({"rect": merged, "tokens": hit, "start": pos, "end": end})
+        if _kw_boundaries_ok(seg["norm"], word_starts, pos, end, norm_kw):
+            hit_idxs = [i for i in range(len(words)) if offsets[i] < offsets[i + 1] and offsets[i] < end and offsets[i + 1] > pos]
+            if hit_idxs:
+                hit = [(words[i].x1, words[i].y1, words[i].x2, words[i].y2) for i in hit_idxs]
+                merged = (min(r[0] for r in hit), min(r[1] for r in hit), max(r[2] for r in hit), max(r[3] for r in hit))
+                found.append({"rect": merged, "tokens": hit, "start": pos, "end": end})
         pos = seg["norm"].find(norm_kw, pos + 1)
     return found
 
