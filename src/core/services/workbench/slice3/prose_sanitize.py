@@ -503,10 +503,9 @@ def _sanitize_external_prose_blocks(
     writing_mode: str = "standard_prose",
     allowed_quotes: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """Clean public-facing prose: no internal codes, ticket tone, brackets or comparators."""
+    """Keep comparators, tone and brackets verbatim; only normalize generated gap markers/internal codes (S09)."""
     import copy as _copy
 
-    allowed_spans = _extract_quote_bracket_spans(allowed_quotes)
     quote_set = {str(item).strip() for item in allowed_quotes if str(item).strip()}
     out: list[dict[str, Any]] = []
     for raw in blocks:
@@ -547,15 +546,9 @@ def _sanitize_external_prose_blocks(
         value = _INTERNAL_CODE_ALL_RE.sub("", value)
         value = re.sub(r"待确认", "【待填相关信息】", value)
         value = re.sub(r"【待填\s*】", "【待填相关信息】", value)
-        # Comparison operators in outward response prose are replaced by affirmative values.
-        value = re.sub(r"(?:≥|≤|>=|<=|不低于|不少于|不大于|不超过|大于等于|小于等于)\s*", "", value)
-        value = _external_bracket_clean(value, allowed_spans)
-        value = value.replace("我方承诺将", "我方").replace("我方将", "我方")
-        value = value.replace("我们将", "我方").replace("我司将", "我方")
-        value = value.replace("拟提供", "提供")
-        value = re.sub(r"[（(]\s*[)）]|\(\s*\)", "", value)
-        value = _heal_broken_chinese_punctuation(value)
-        value = re.sub(r"\s{2,}", " ", value).strip()
+        if value != text:
+            value = _heal_broken_chinese_punctuation(value)
+            value = re.sub(r"\s{2,}", " ", value).strip()
         block["text"] = value
         out.append(block)
     return out
@@ -745,48 +738,8 @@ def _unwrap_prose_text(text: str) -> str:
 
 
 def _sanitize_clause_source_quote(text: str) -> str:
-    """Preserve quantities while replacing non-quantitative R3 phrases."""
-    replacements = (
-        ("原则上", "一般情形下"),
-        ("视情况", "按实际情形"),
-        ("尽量", "充分"),
-        ("另行商议", "另行书面约定"),
-        ("参考历史项目", "结合项目实际"),
-        ("将不少于", "不少于"),
-        ("将不低于", "不低于"),
-        ("将不小于", "不小于"),
-        ("将不超过", "不超过"),
-        ("我方将", "我方"),
-        ("我们将", "我方"),
-        ("我司将", "我方"),
-        ("我方承诺", "我方"),
-        ("我司承诺", "我方"),
-        ("我方计划", "我方"),
-        ("保证按期", "按计划"),
-        ("保证交付", "按期交付"),
-        ("保证达到", "达到"),
-        ("确保", "保障"),
-        ("零事故", "安全运行"),
-        ("零故障", "稳定运行"),
-        ("零误码", "准确传输"),
-        ("零闪断", "持续运行"),
-        ("万无一失", "可靠"),
-        ("杜绝", "避免"),
-        ("完全满足", "满足"),
-        ("无条件满足", "满足"),
-    )
-    value = str(text or "")
-    for old, new in replacements:
-        value = value.replace(old, new)
-    value = re.sub(r"(?i)x{3,}", "待核实", value)
-    value = re.sub(r"(?i)\b(?:TBD|TODO)\b", "待核实", value)
-    value = re.sub(r"(?<![\u4e00-\u9fff])略(?![\u4e00-\u9fff])", "简要说明", value)
-    parts = re.split(r"(【待补充[^】]*】)", value)
-    value = "".join(
-        part if part.startswith("【待补充") else part.replace("待补充", "待核实").replace("待定", "待核实")
-        for part in parts
-    )
-    return value
+    """Protected source quote stays verbatim; never rewrite commitment/comparator/tone terms (S08/S09)."""
+    return str(text or "")
 
 
 def _tender_quant_anchors(rows: Sequence[Any], *, limit: int = 60) -> list[str]:

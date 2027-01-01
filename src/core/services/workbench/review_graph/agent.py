@@ -18,6 +18,7 @@ from core.services.workbench.deviation.agent import _base_pkt, _pkt_wrap, _read_
 from core.services.workbench.repository import StaleRevisionError, digest, json_dump
 from core.services.workbench.review_graph.reconcile import SIX_STATES, _dispositions
 from core.services.workbench.review_ops import (
+    _chapter_matches,
     _compact,
     _heading_level,
     _local_findings,
@@ -1002,23 +1003,6 @@ def _parse_bid_ref(raw: Any, row_ids: set[str]) -> tuple[str, str, str]:
     return "", "", text
 
 
-def _chapter_matches(chapter: str, hint: str) -> bool:
-    """Boundary-safe chapter match: numeric prefix 3.2 matches 3.2 HIS, never 3.20 PACS."""
-    c_ch, c_hint = _compact(chapter), _compact(hint)
-    if not c_ch or not c_hint:
-        return False
-    if c_ch == c_hint:
-        return True
-    m_ch = re.match(r"^(\d+(?:\.\d+)*)", c_ch)
-    m_hint = re.match(r"^(\d+(?:\.\d+)*)", c_hint)
-    if m_ch or m_hint:
-        if not (m_ch and m_hint):
-            return False
-        na, nb = m_ch.group(1), m_hint.group(1)
-        return na == nb or na.startswith(nb + ".") or nb.startswith(na + ".")
-    return c_hint in c_ch or c_ch in c_hint
-
-
 def _loc_match(hint: str, target_loc: str) -> bool:
     """Exact or non-alphanumeric boundary match: 段落1 matches 段落1, never 段落10."""
     ca, cb = _compact(hint), _compact(target_loc)
@@ -1462,9 +1446,19 @@ def _review_anom(code: str, msg: str) -> dict[str, Any]:
     return {"code": code, "severity": "warning", "target_id": "review", "evidence": msg, "auto_fixable": False, "user_message": um}
 
 
+_VISUAL_SYSTEM_PLACEHOLDER_PATTERNS = (
+    re.compile(r"^内嵌图片未完成视觉核验（未看图，已核 \d+/\d+）$"),
+    re.compile(r"^PDF 页渲染器（pdftoppm）不可用，未导出只读页图，视觉核验未完成$"),
+    re.compile(r"^PDF 第 \d+ 页渲染失败，未导出只读页图，视觉核验未完成$"),
+    re.compile(r"^内嵌图片无法解码导出只读图片清单，视觉核验未完成$"),
+    re.compile(r"^仅导出 \d+/\d+ 张只读图片，剩余图片未导出，视觉核验未完成$"),
+)
+
+
 def _is_visual_warning(text: str) -> bool:
-    s = str(text or "")
-    return any(tok in s for tok in ("未看图", "视觉核验", "只读页图", "页图渲染", "内嵌图片"))
+    """Only clear exact tool-generated visual placeholder notes, never host-specific reasons (R10)."""
+    s = str(text or "").strip()
+    return any(pattern.fullmatch(s) for pattern in _VISUAL_SYSTEM_PLACEHOLDER_PATTERNS)
 
 
 def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, Any], result: dict[str, Any], raw_bytes: int):

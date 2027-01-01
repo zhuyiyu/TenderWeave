@@ -290,18 +290,59 @@ def _build_reference_docx(
     return buffer.getvalue()
 
 
-def _formal_export_blocks(
+class _FormalExportBlocks(list):
+    """Export block list carrying plain-Chinese style warnings without altering block text."""
+
+    warnings: list[dict[str, Any]]
+
+
+def _formal_export_warnings(
     blocks: list[dict[str, Any]], *, writing_mode: str = "clause_by_clause", check_style: bool | None = None
 ) -> list[dict[str, Any]]:
+    from core.services.workbench.slice3 import NON_T_SCHEDULE_RE, lint_chapter_text
+
+    joined = "\n".join(str(block.get("text") or "") for block in blocks)
+    if check_style is None:
+        check_style = writing_mode == "standard_prose"
+    lint_mode = "standard_prose" if check_style else (writing_mode or "clause_by_clause")
+    lint = lint_chapter_text(joined, writing_mode=lint_mode, blocks=blocks)
+    warnings = [dict(item) for item in lint.get("findings", []) if item.get("severity") == "warning"]
+    for item in warnings:
+        if not item.get("user_message"):
+            idx = item.get("paragraph_index")
+            prefix = f"第{idx + 1}段" if isinstance(idx, int) else "正文"
+            item["user_message"] = f"{prefix}存在风格提醒：{item.get('message') or '请核对原文后人工确认'}。已保留原文。"
+    seen_terms = {str(item.get("original_term") or item.get("term") or "") for item in warnings}
+    for match in NON_T_SCHEDULE_RE.finditer(joined):
+        term = match.group(0)
+        if term in seen_terms:
+            continue
+        seen_terms.add(term)
+        warnings.append(
+            {
+                "code": "COMMERCIAL_SCHEDULE_PREFIX_INVALID",
+                "severity": "warning",
+                "paragraph_index": None,
+                "original_term": term,
+                "term": term,
+                "risk": "计时前缀风格提醒",
+                "suggestion": "建议统一为 T+N 计时写法，已保留原文。",
+                "message": "建议统一使用 T+N 计时前缀",
+                "user_message": f"正文出现“{term}”这类非 T+N 计时前缀，建议统一为 T+N；已保留原文。",
+            }
+        )
+    return warnings
+
+
+def _formal_export_blocks(
+    blocks: list[dict[str, Any]],
+    *,
+    writing_mode: str = "clause_by_clause",
+    check_style: bool | None = None,
+    warnings_out: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     from core.errors import FormalContentUnverifiedError
-    from core.services.workbench.slice3 import (
-        FORBIDDEN_PROMISE_RE,
-        NON_T_SCHEDULE_RE,
-        SENSITIVE_TERM_RE,
-        _mask,
-        _WHITELIST_RE,
-        lint_chapter_text,
-    )
+    from core.services.workbench.slice3 import lint_chapter_text
 
     pending = [
         str(block.get("block_id") or "")
@@ -314,37 +355,38 @@ def _formal_export_blocks(
             details={"finding_ids": pending[:200], "reason_code": "FORMAL_PLACEHOLDER_REMAINS"},
         )
     joined = "\n".join(str(block.get("text") or "") for block in blocks)
-    masked = _mask(joined, _WHITELIST_RE)
-    masked = re.sub(r"质量保证期|履约保证金|安全保障", "", masked)
-    # Standards, certificate IDs and common bracket references are not
-    # content promises.  Mask them before the content-redline checks.
-    masked = re.sub(r"[（(][^）)]*(?:GB/T|ISO/IEC|YD/T|IEC|RFC|EN)[^）)]*[）)]", "", masked)
-    redline = bool(
-        FORBIDDEN_PROMISE_RE.search(masked) or SENSITIVE_TERM_RE.search(masked) or NON_T_SCHEDULE_RE.search(masked)
-    )
     if check_style is None:
         check_style = writing_mode == "standard_prose"
-    style_blocking = False
-    if check_style:
-        lint = lint_chapter_text(joined, writing_mode="standard_prose")
-        style_blocking = any(
-            item.get("severity") == "blocking" and item.get("code") == "STYLE_STRUCTURE_VIOLATION"
-            for item in lint.get("findings", [])
-        )
-    if redline or style_blocking:
+    lint_mode = "standard_prose" if check_style else (writing_mode or "clause_by_clause")
+    lint = lint_chapter_text(joined, writing_mode=lint_mode, blocks=blocks)
+    hard_codes = {
+        "DESENSITIZE_DENYLIST_UNSAFE", "DESENSITIZE_ENTITY_LEAK", "PROMPT_INJECTION_LEAK",
+        "RAW_JSON_SYNTAX_LEAK", "INTERNAL_ID_OR_PLACEHOLDER_LEAK",
+        "INTERNAL_ORCHESTRATION_META_LEAK", "STYLE_META_PHRASE_LEAK",
+        "RAW_MARKDOWN_PIPE_LEAK", "STANDALONE_PLACEHOLDER_CELL_OR_PARA",
+    }
+    hard_findings = [
+        item for item in lint.get("findings", [])
+        if item.get("severity") == "blocking" and str(item.get("code") or "") in hard_codes
+    ]
+    if hard_findings:
         raise FormalContentUnverifiedError(
-            "正式导出正文未通过红线/合规复核，请先修正写章阻断项",
+            "正式导出正文未通过隐私、未解占位或活动内容等红线复核，请先修正阻断项",
             details={
-                "finding_ids": (["STYLE_STRUCTURE_VIOLATION"] if style_blocking else [])
-                + (["FORBIDDEN_PROMISE_OR_SENSITIVE"] if redline else []),
+                "finding_ids": sorted({str(item.get("code")) for item in hard_findings})[:200],
                 "reason_code": "FORMAL_REDLINE_REMAINS",
             },
         )
-    cleaned = []
+    warnings = _formal_export_warnings(blocks, writing_mode=writing_mode, check_style=check_style)
+    if warnings_out is not None:
+        warnings_out.extend(warnings)
+    cleaned: list[dict[str, Any]] = []
     for block in blocks:
         item = dict(block)
         text = str(item.get("text") or "")
         text = re.sub(r"〔\d+〕", "", text)
         item["text"] = text
         cleaned.append(item)
-    return cleaned
+    result = _FormalExportBlocks(cleaned)
+    result.warnings = warnings
+    return result

@@ -43,7 +43,30 @@ def _first_key(item: Mapping[str, Any], keys: Sequence[str]) -> Any:
     return next((item[k] for k in keys if k in item and item[k] is not None), None)
 
 def _chap_ok(chapter: str, includes: Sequence[str]) -> bool:
-    return not includes or any(_compact(r) in _compact(chapter) or _compact(chapter) in _compact(r) for r in includes)
+    """Boundary-safe chapter match shared with review_ops/agent: 3.2 matches 3.2 HIS, never 3.20 PACS."""
+    c_ch = _compact(chapter)
+    if not includes:
+        return True
+    if not c_ch:
+        return False
+    for raw in includes:
+        c_hint = _compact(raw)
+        if not c_hint:
+            continue
+        if c_ch == c_hint:
+            return True
+        m_ch = re.match(r"^(\d+(?:\.\d+)*)", c_ch)
+        m_hint = re.match(r"^(\d+(?:\.\d+)*)", c_hint)
+        if m_ch or m_hint:
+            if not (m_ch and m_hint):
+                continue
+            na, nb = m_ch.group(1), m_hint.group(1)
+            if na == nb or na.startswith(nb + ".") or nb.startswith(na + "."):
+                return True
+            continue
+        if c_hint in c_ch or c_ch in c_hint:
+            return True
+    return False
 
 def _warranty_val(num: str, unit: str) -> str:
     v = float(num) / 12.0 if "月" in unit else float(num)

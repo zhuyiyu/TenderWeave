@@ -9,12 +9,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 _MANUAL_HEADING = re.compile(r"^\s*(?:\d+(?:\.\d+)*[.\s、]|第[一二三四五六七八九十]+[章节条款]|第[一二三四五六七八九十\d]+[章节]|[（(][一二三四五六七八九十\d]+[）)])")
 
-_LIST = re.compile(r"(?m)^\s*(?:[-*•●▪▫]|(?:\d+|[a-zA-Z])[.)、]|（\d+）|\(\d+\)|[①-⑳])\s+")
-
-_PSEUDO = re.compile(r"第一[，,、：:].+?第二|一是.+?二是|首先.+?其次|其一.+?其二")
-
-_BRACKET = re.compile(r"（[^）\n]+）|\([^)\n]+\)")
-
 _PROMISE = re.compile(r"我方将|我们将|我方承诺|我方计划|确保|保证按期|保证交付|零事故|零故障|零误码|零闪断|万无一失|杜绝")
 
 _NUM_UNIT = re.compile(r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(Tbps|Gbps|Mbps|Mpps|TB|GB|MB|U|W|ms|天|个月|月|年|小时|分钟|%|‰|台|套|个|路|口|核|万元|元)?", re.I)
@@ -36,6 +30,11 @@ LIST_LINE_RE = re.compile(r"(?m)^\s*(?:[-*•●▪▫]|(?:\d+|[a-zA-Z])[.)、]|
 PSEUDO_ORDINAL_RE = re.compile(r"第一[，,、：:].+?第二|一是.+?二是|首先.+?其次|其一.+?其二")
 
 BRACKET_RE = re.compile(r"（[^）\n]+）|\([^)\n]+\)")
+
+# Single-source aliases kept for existing imports (S10).
+_LIST = LIST_LINE_RE
+_PSEUDO = PSEUDO_ORDINAL_RE
+_BRACKET = BRACKET_RE
 
 _LEGAL_BRACKET_RE = re.compile(
     r"(?:法定代表人|单位负责人)[（(](?:单位负责人|法定代表人|或其委托代理人|或委托代理人|或授权代表)[)）]"

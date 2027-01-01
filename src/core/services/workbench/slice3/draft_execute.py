@@ -242,8 +242,7 @@ class _Slice3DraftExecuteMixin(_Slice3Base):
             allowed_quotes=allowed_quotes, blocks=blocks,
         )
         _repair_fixes_applied = False
-        _fixable_codes = {"STYLE_STRUCTURE_VIOLATION", "FORBIDDEN_PROMISE_OR_SENSITIVE",
-                          "DESENSITIZE_ENTITY_LEAK", "STYLE_META_PHRASE_LEAK",
+        _fixable_codes = {"DESENSITIZE_ENTITY_LEAK", "STYLE_META_PHRASE_LEAK",
                           "RAW_MARKDOWN_PIPE_LEAK", "INTERNAL_ID_OR_PLACEHOLDER_LEAK",
                           "RAW_JSON_SYNTAX_LEAK"}
         _blocking_codes = {str(item.get("code")) for item in rules.get("findings") or []
@@ -310,14 +309,10 @@ class _Slice3DraftExecuteMixin(_Slice3Base):
                     _repair_payload = {
                         "targets": targets,
                         "rule": ("仅返回 fixes 列表，每项含 index 与修正后的完整段落 text；"
-                                 "只修正给定 index，保留全部数值、单位、期限、cited_req_ids；"
-                                 "阻断码处理：STYLE_STRUCTURE_VIOLATION 须去分点/段内序数/非必要括号；"
-                                 "FORBIDDEN_PROMISE_OR_SENSITIVE 禁用清单：我方将/我们将/我方承诺/我方计划/确保/保证按期/"
-                                 "保证交付/零事故/零故障/零误码/零闪断/万无一失/杜绝/原则上/视情况/尽量/另行商议/"
-                                 "参考历史项目/将不少于/将不低于/将不小于/将不超过/待补充；"
+                                 "只修正给定 index，保留全部数值、单位、期限、cited_req_ids，"
+                                 "并原样保留承诺语气、比较符与括号，不得自行改写用户承诺；"
                                  "RAW_JSON_SYNTAX_LEAK/INTERNAL_ID_OR_PLACEHOLDER_LEAK/RAW_MARKDOWN_PIPE_LEAK 须清除原始 JSON、内部编号与管道符；"
-                                 "请改为客观能力与措施表述；涉及实名一律改称采购人或角色称谓，"
-                                 "不得复述任何实体原名。"),
+                                 "涉及实名一律改称采购人或角色称谓，不得复述任何实体原名。"),
                     }
                     _env_active_lr = bool((os.environ.get("GAW_DRAFT_DESENSITIZE_DENYLIST") or "").strip())
                     _repair_message = _prepare_sanitized_repair_message(
@@ -381,7 +376,7 @@ class _Slice3DraftExecuteMixin(_Slice3Base):
         blocks = _sanitize_external_prose_blocks(
             blocks, writing_mode=writing_mode, allowed_quotes=allowed_quotes)
         _refresh_body_link_hashes(blocks, body_links)
-        lint_chapter_text(
+        rules = lint_chapter_text(
             "\n".join(block["text"] for block in blocks), writing_mode=writing_mode,
             allowed_quotes=allowed_quotes, blocks=blocks)
         import os as _os_export

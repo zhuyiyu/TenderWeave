@@ -117,13 +117,15 @@ def _node_text(node: Any, skip_deleted: bool = True) -> str:
 
 def _heading_level(text: str, style: str, outline: str) -> int | None:
     t = text.strip()
-    if not t or len(t) > 48 or t in {"目录", "目 录"} or "toc" in style.casefold() or re.search(r"(?:\.{3,}|…{2,})", t):
+    if not t or t in {"目录", "目 录"} or "toc" in style.casefold() or re.search(r"(?:\.{3,}|…{2,})", t):
         return None
     hm = re.match(r"^(?:heading|标题)\s*([1-9])$", style, re.I)
     if hm:
         return int(hm.group(1))
     if outline.isdigit():
         return min(9, int(outline) + 1)
+    if len(t) > 48:
+        return None
     m4 = re.match(r"^(\d+(?:\.\d+)+)\s+\S.{0,38}$", t)
     if m4 and not t.endswith("。"):
         return min(4, len(m4.group(1).split(".")))
@@ -250,8 +252,25 @@ def _block_vendor(block: Mapping[str, Any], vendors: Sequence[str]) -> str:
     hay = _compact(f"{block.get('chapter', '')} {block.get('headings', '')} {block.get('text', '')}")
     return next((v for v in vendors if _compact(v) and _compact(v) in hay), "")
 
+def _chapter_matches(chapter: str, hint: str) -> bool:
+    """Boundary-safe chapter match: numeric prefix 3.2 matches 3.2 HIS, never 3.20 PACS."""
+    c_ch, c_hint = _compact(chapter), _compact(hint)
+    if not c_ch or not c_hint:
+        return False
+    if c_ch == c_hint:
+        return True
+    m_ch = re.match(r"^(\d+(?:\.\d+)*)", c_ch)
+    m_hint = re.match(r"^(\d+(?:\.\d+)*)", c_hint)
+    if m_ch or m_hint:
+        if not (m_ch and m_hint):
+            return False
+        na, nb = m_ch.group(1), m_hint.group(1)
+        return na == nb or na.startswith(nb + ".") or nb.startswith(na + ".")
+    return c_hint in c_ch or c_ch in c_hint
+
+
 def _chap_ok(chapter: str, includes: Sequence[str]) -> bool:
-    return not includes or any(_compact(r) in _compact(chapter) or _compact(chapter) in _compact(r) for r in includes)
+    return not includes or any(_chapter_matches(chapter, r) for r in includes)
 
 def _scope_blocks(doc: Mapping[str, Any], includes: Sequence[str], vendors: Sequence[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     kept, skipped = [], []

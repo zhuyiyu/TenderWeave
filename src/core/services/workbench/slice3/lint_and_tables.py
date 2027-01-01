@@ -5,33 +5,57 @@ from collections.abc import Sequence
 from typing import Any
 from core.errors import InvalidInputError
 from core.services.workbench.repository import json_dump, new_id
-from .prose_sanitize import _clean_pipe_row_text, _extract_quote_bracket_spans, _heal_broken_chinese_punctuation, _refresh_body_link_hashes, _sanitize_clause_source_quote, _sanitize_draft_quote, _sanitized_prompt_block, _strip_allowed_brackets, _strip_internal_ids_from_text, _tender_quant_anchors, _unwrap_prose_text
-from .schemas import BRACKET_RE, FORBIDDEN_PROMISE_RE, INTERNAL_ID_RE, LIST_LINE_RE, NON_T_SCHEDULE_RE, PSEUDO_ORDINAL_RE, RAW_JSON_SYNTAX_RE, RAW_MARKDOWN_PIPE_RE, SENSITIVE_TERM_RE, SUBJECTLESS_VERB_RE, SUBJECT_OK_RE, T_ORIGIN_RE, T_SCHEDULE_RE, _AI_META_PHRASE_RE, _BROKEN_PUNCT_RE, _CN_NUMERAL_MASK_RE, _ChapterOut, _DEADLINE, _DraftParagraph, _DraftTable, _INTERNAL_META_RE, _LEGAL_BRACKET_RE, _NUM_UNIT, _PIPE_SEP_RE, _PLACEHOLDER_ONLY_RE, _PROCEDURAL_SECTION_RE, _SUBJECT, _SUPPLEMENT_ONLY_RE, _WHITELIST_RE
+from .prose_sanitize import _clean_pipe_row_text, _heal_broken_chinese_punctuation, _refresh_body_link_hashes, _sanitize_draft_quote, _sanitized_prompt_block, _strip_allowed_brackets, _strip_internal_ids_from_text, _tender_quant_anchors, _unwrap_prose_text
+from .schemas import BRACKET_RE, FORBIDDEN_PROMISE_RE, INTERNAL_ID_RE, LIST_LINE_RE, NON_T_SCHEDULE_RE, PSEUDO_ORDINAL_RE, RAW_JSON_SYNTAX_RE, RAW_MARKDOWN_PIPE_RE, SENSITIVE_TERM_RE, SUBJECTLESS_VERB_RE, SUBJECT_OK_RE, T_ORIGIN_RE, T_SCHEDULE_RE, _AI_META_PHRASE_RE, _BROKEN_PUNCT_RE, _CN_NUMERAL_MASK_RE, _ChapterOut, _DEADLINE, _DraftParagraph, _DraftTable, _INTERNAL_META_RE, _NUM_UNIT, _PIPE_SEP_RE, _PLACEHOLDER_ONLY_RE, _PROCEDURAL_SECTION_RE, _SUBJECT, _SUPPLEMENT_ONLY_RE, _WHITELIST_RE
 from .schemas import _pkg_attr
+
+_STYLE_TERM_RISK: dict[str, tuple[str, str]] = {
+    "零误码": ("绝对化承诺风险", "“零误码”容易被当成必须举证的硬指标，建议核实依据后改为可量化、可验证的客观表述。"),
+    "零故障": ("绝对化承诺风险", "“零故障”属于绝对化承诺，建议核实依据后改为可验证的客观表述。"),
+    "零事故": ("绝对化承诺风险", "“零事故”属于绝对化承诺，建议核实依据后改为可验证的客观表述。"),
+    "零闪断": ("绝对化承诺风险", "“零闪断”属于绝对化承诺，建议核实依据后改为可验证的客观表述。"),
+    "万无一失": ("绝对化承诺风险", "“万无一失”属于绝对化承诺，建议核实依据后改为可验证的客观表述。"),
+    "杜绝": ("绝对化承诺风险", "“杜绝”属于绝对化承诺，建议核实依据后改为可验证的客观表述。"),
+    "确保": ("承诺式表述风险", "“确保”属于承诺式表述，建议核实依据后改为客观能力或措施表述。"),
+    "保证按期": ("承诺式表述风险", "“保证按期”属于承诺式表述，建议核实依据后改为可验证的进度安排。"),
+    "保证交付": ("承诺式表述风险", "“保证交付”属于承诺式表述，建议核实依据后改为可验证的交付安排。"),
+    "保证达到": ("承诺式表述风险", "“保证达到”属于承诺式表述，建议核实依据后改为可验证的指标表述。"),
+    "完全满足": ("绝对化承诺风险", "“完全满足”属于绝对化表述，建议核实依据后改为逐项客观响应。"),
+    "无条件满足": ("绝对化承诺风险", "“无条件满足”属于绝对化表述，建议核实依据后改为客观响应。"),
+    "我方将": ("承诺式表述风险", "“我方将”属于未来承诺语气，建议确认是否改为客观能力或已落实安排。"),
+    "我们将": ("承诺式表述风险", "“我们将”属于未来承诺语气，建议确认是否改为客观能力或已落实安排。"),
+    "我司将": ("承诺式表述风险", "“我司将”属于未来承诺语气，建议确认是否改为客观能力或已落实安排。"),
+    "我方承诺": ("承诺式表述风险", "“我方承诺”属于承诺式表述，建议确认是否改为可验证的履约安排。"),
+    "我司承诺": ("承诺式表述风险", "“我司承诺”属于承诺式表述，建议确认是否改为可验证的履约安排。"),
+    "我方计划": ("计划式表述风险", "“我方计划”属于计划式表述，建议确认是否改为明确可核的安排。"),
+    "国产化替代": ("敏感口径风险", "“国产化替代”涉及招标口径和合规表述，建议核对原文依据后由你确认是否调整。"),
+    "国产替代化": ("敏感口径风险", "“国产替代化”涉及招标口径和合规表述，建议核对原文依据后由你确认是否调整。"),
+}
+_TONE_SUGGESTION_TERMS = ("拟提供", "原则上", "视情况", "尽量", "另行商议", "参考历史项目")
+
+def _style_suggestion(index: int, block_id: str, paragraph: str, term: str, *,
+                      risk: str = "", advice: str = "",
+                      code: str = "FORBIDDEN_PROMISE_OR_SENSITIVE") -> dict[str, Any]:
+    default_risk, default_advice = _STYLE_TERM_RISK.get(
+        term, ("措辞或承诺风险", "建议核对招标原文和上下文后由你确认是否调整，系统不会自动改写原句。"))
+    risk = risk or default_risk
+    advice = advice or default_advice
+    return {
+        "code": code, "severity": "warning",
+        "paragraph_index": index, "paragraph": index + 1,
+        "block_id": block_id, "original_term": term, "term": term,
+        "quote": paragraph[:160], "risk": risk, "suggestion": advice,
+        "message": f"{risk}：{advice}",
+        "user_message": f"第{index + 1}段出现“{term}”，{risk}：{advice}系统不会自动改写原句。",
+        "evidence_fact_unchanged": True,
+    }
 
 def _deterministic_lint_remediate(blocks: Sequence[dict[str, Any]], *,
                                   writing_mode: str = "standard_prose",
                                   allowed_quotes: Sequence[str] = ()) -> list[dict[str, Any]]:
-    """Deterministic last-mile repair; never removes sensitive entities or Gate 2 blocks."""
+    """Structural cleanup only; never silently rewrite commitments, comparators, tone or brackets (S08/S09)."""
     import copy as _copy
     from core.services.workbench.rewrite import _INJECTION_RE
-    replacements = (
-        ("原则上", "一般情形下"), ("视情况", "按实际情形"), ("尽量", "充分"),
-        ("另行商议", "另行书面约定"), ("参考历史项目", "结合项目实际"),
-        ("将不少于", "不少于"), ("将不低于", "不低于"), ("将不小于", "不小于"),
-        ("将不超过", "不超过"), ("我方将", "我方"), ("我们将", "我方"),
-        ("我司将", "我方"), ("我方承诺", "我方"), ("我司承诺", "我方"),
-        ("我方计划", "我方"), ("保证按期", "按计划"),
-        ("保证交付", "按期交付"), ("保证达到", "达到"),
-        ("零事故", "安全运行"), ("零故障", "稳定运行"),
-        ("零误码", "准确传输"), ("零闪断", "持续运行"), ("万无一失", "可靠"),
-        ("杜绝", "避免"), ("确保", "通过措施保障"),
-        ("完全满足", "满足"), ("无条件满足", "满足"),
-        ("待定", "待核实"), ("TBD", "待核实"), ("TODO", "待核实"),
-        ("（略）", ""), ("(略)", ""),
-        ("国产化替代", "成熟方案"), ("国产替代化", "成熟方案"),
-    )
-    allowed_spans = _extract_quote_bracket_spans(allowed_quotes)
     out: list[dict[str, Any]] = []
     for raw in blocks:
         if not isinstance(raw, dict):
@@ -48,8 +72,6 @@ def _deterministic_lint_remediate(blocks: Sequence[dict[str, Any]], *,
         text = RAW_JSON_SYNTAX_RE.sub("", text)
         text = _clean_pipe_row_text(text)
         text = _strip_internal_ids_from_text(text)
-        for old, new in replacements:
-            text = text.replace(old, new)
         text = re.sub(r"(?i)x{3,}", "待核实", text)
         text = re.sub(r"(?i)\b(?:TBD|TODO)\b", "待核实", text)
         text = re.sub(r"(?<![\u4e00-\u9fff])略(?![\u4e00-\u9fff])", "简要说明", text)
@@ -57,20 +79,6 @@ def _deterministic_lint_remediate(blocks: Sequence[dict[str, Any]], *,
         parts = re.split(r"(【待补充[^】]*】)", text)
         text = "".join(part if part.startswith("【待补充") else part.replace("待补充", "待核实")
                        for part in parts)
-        # Remove list markers / pseudo ordinals / non-whitelisted brackets.
-        while LIST_LINE_RE.search(text):
-            text = LIST_LINE_RE.sub("", text)
-        text = re.sub(r"(?m)^\s*(?:[-*•●▪▫]\s*)?(?:第一[，,、：:]|一是|首先|其次|其一|其二)\s*", "", text)
-        text = re.sub(r"(?m)^\s*(?:\d+|[a-zA-Z])[.)、]\s*", "", text)
-        text = re.sub(r"第[一二三四五六七八九十]+[，,、：:]", "", text)
-        text = re.sub(r"(?:一是|二是|首先|其次|其一|其二)[，,、：:]?", "", text)
-        def _bracket(match: re.Match[str]) -> str:
-            span = match.group(0)
-            if _LEGAL_BRACKET_RE.fullmatch(span) or span in allowed_spans:
-                return span
-            return span[1:-1]
-        if writing_mode in {"standard_prose", "commercial_draft"}:
-            text = BRACKET_RE.sub(_bracket, text)
         text = _INTERNAL_META_RE.sub("", text)
         text = _heal_broken_chinese_punctuation(text)
         text = re.sub(r"\s{2,}", " ", text).strip()
@@ -457,15 +465,15 @@ def lint_chapter_text(text: str, *, writing_mode: str = "standard_prose",
     from core.services.workbench.rewrite import _INJECTION_RE
     static_scanner = DesensitizationScanner(denylist=[])
     policy_patterns, policy_whitelist = _load_r3_policy()
-    entries: list[tuple[int, str, str]] = []
+    entries: list[tuple[int, str, str, str]] = []
     if blocks is not None:
         entries = [(index, str(block.get("kind") or "paragraph"),
-                    str(block.get("text") or ""))
+                    str(block.get("text") or ""), str(block.get("block_id") or ""))
                    for index, block in enumerate(blocks) if isinstance(block, dict)]
     else:
-        entries = [(index, "paragraph", paragraph)
+        entries = [(index, "paragraph", paragraph, "")
                    for index, paragraph in enumerate(str(text or "").split("\n"))]
-    for index, kind, paragraph in entries:
+    for index, kind, paragraph, block_id in entries:
         if not paragraph.strip():
             continue
         masked_paragraph = _mask(paragraph, _WHITELIST_RE)
@@ -476,15 +484,32 @@ def lint_chapter_text(text: str, *, writing_mode: str = "standard_prose",
             and any(paragraph.strip() == str(quote).strip() for quote in allowed_quotes)
             and not paragraph.strip().startswith("我方响应")
             and not has_injection)
-        policy_text = _sanitize_clause_source_quote(paragraph) if _clause_source_quote else paragraph
+        policy_text = paragraph
         masked_r3 = _mask_r3_text(policy_text, policy_whitelist)
         policy_hit = any(pattern.search(masked_r3) for pattern, _label in policy_patterns)
-        if (not _clause_source_quote
-                and (FORBIDDEN_PROMISE_RE.search(masked_promise)
-                     or SENSITIVE_TERM_RE.search(masked_promise)
-                     or policy_hit)):
-            findings.append({"code": "FORBIDDEN_PROMISE_OR_SENSITIVE", "severity": "blocking",
-                             "paragraph_index": index, "message": "正文不得使用空泛或绝对承诺"})
+        if not _clause_source_quote:
+            suggestion_terms: list[str] = []
+            for match in FORBIDDEN_PROMISE_RE.finditer(masked_promise):
+                term = match.group(0)
+                if term and term not in suggestion_terms:
+                    suggestion_terms.append(term)
+            for match in SENSITIVE_TERM_RE.finditer(masked_promise):
+                term = match.group(0)
+                if term and term not in suggestion_terms:
+                    suggestion_terms.append(term)
+            if policy_hit:
+                for pattern, _label in policy_patterns:
+                    match = pattern.search(masked_r3)
+                    if match and match.group(0) and match.group(0) not in suggestion_terms:
+                        suggestion_terms.append(match.group(0))
+            for term in suggestion_terms:
+                findings.append(_style_suggestion(index, block_id, paragraph, term))
+            for term in _TONE_SUGGESTION_TERMS:
+                if term in paragraph and term not in suggestion_terms:
+                    findings.append(_style_suggestion(
+                        index, block_id, paragraph, term, code="STYLE_TONE_SUGGESTION",
+                        risk="意向性或弹性表述风险",
+                        advice="已保留原文语气，建议你确认是否需要改为明确承诺或维持原意。"))
         if RAW_JSON_SYNTAX_RE.search(paragraph):
             findings.append({"code": "RAW_JSON_SYNTAX_LEAK", "severity": "blocking",
                              "paragraph_index": index,
@@ -533,31 +558,42 @@ def lint_chapter_text(text: str, *, writing_mode: str = "standard_prose",
         if writing_mode in {"standard_prose", "commercial_draft"}:
             if not SUBJECT_OK_RE.search(paragraph) and SUBJECTLESS_VERB_RE.search(paragraph.strip()):
                 findings.append({"code": "MISSING_FULFILLMENT_SUBJECT", "severity": "warning",
-                                 "paragraph_index": index, "message": "自然段缺少明确履约主语"})
+                                 "paragraph_index": index, "paragraph": index + 1,
+                                 "block_id": block_id, "message": "自然段缺少明确履约主语",
+                                 "user_message": f"第{index + 1}段缺少明确履约主语，建议补充“我方”等主体；已保留原文。"})
             bracket_text = _strip_allowed_brackets(paragraph, allowed_quotes)
-            if LIST_LINE_RE.search(paragraph) or PSEUDO_ORDINAL_RE.search(paragraph) or BRACKET_RE.search(bracket_text):
-                findings.append({"code": "STYLE_STRUCTURE_VIOLATION", "severity": "blocking",
-                                 "paragraph_index": index, "message": "标准自然段不得使用分点、段内序数或非必要括号"})
-        if writing_mode == "clause_by_clause" and not _clause_source_quote:
-            if re.match(r"^\s*(?:我方将|我们将|我方承诺|我方计划)", paragraph):
-                findings.append({"code": "FORBIDDEN_PROMISE_OR_SENSITIVE", "severity": "blocking",
-                                 "paragraph_index": index, "message": "逐条响应不得使用未来承诺"})
-            if re.match(r"^\s*[A-Z]\s*\+\s*\d", paragraph):
-                findings.append({"code": "COMMERCIAL_SCHEDULE_PREFIX_INVALID", "severity": "blocking",
-                                 "paragraph_index": index, "message": "计时起算点必须统一为 T+N"})
+            style_match = (LIST_LINE_RE.search(paragraph)
+                           or PSEUDO_ORDINAL_RE.search(paragraph)
+                           or BRACKET_RE.search(bracket_text))
+            if style_match:
+                term = style_match.group(0).strip()
+                findings.append(_style_suggestion(
+                    index, block_id, paragraph, term, code="STYLE_STRUCTURE_VIOLATION",
+                    risk="排版风格提醒",
+                    advice="已保留原文；如果招标文件未强制自然段格式，可自行决定是否调整分点、段内序数或括号。"))
+        if (writing_mode == "clause_by_clause" and not _clause_source_quote
+                and re.match(r"^\s*[A-Z]\s*\+\s*\d", paragraph)):
+            findings.append(_style_suggestion(
+                index, block_id, paragraph, paragraph.strip()[:20],
+                code="COMMERCIAL_SCHEDULE_PREFIX_INVALID",
+                risk="计时前缀风格提醒",
+                advice="建议统一为 T+N 计时写法，已保留原文。"))
     if writing_mode == "commercial_draft":
         joined_text = "\n".join(item[2] for item in entries)
         if T_SCHEDULE_RE.search(joined_text) and not T_ORIGIN_RE.search(joined_text):
             findings.append({"code": "COMMERCIAL_SCHEDULE_T_ORIGIN_UNDEFINED",
-                             "severity": "blocking", "paragraph_index": None,
-                             "message": "T+N 首次出现必须声明统一 T 起算点"})
+                             "severity": "warning", "paragraph_index": None,
+                             "message": "T+N 首次出现建议声明统一 T 起算点",
+                             "user_message": "正文出现 T+N 计时但未说明起算点，建议补充统一 T 起算点；已保留原文。"})
         if NON_T_SCHEDULE_RE.search(joined_text):
             findings.append({"code": "COMMERCIAL_SCHEDULE_PREFIX_INVALID",
-                             "severity": "blocking", "paragraph_index": None,
-                             "message": "禁止混用非 T+N 计时前缀"})
+                             "severity": "warning", "paragraph_index": None,
+                             "message": "建议统一使用 T+N 计时前缀",
+                             "user_message": "正文混用了非 T+N 计时前缀，建议统一为 T+N；已保留原文。"})
+    warnings = [item for item in findings if item.get("severity") == "warning"]
     return {"blocking_count": sum(item["severity"] == "blocking" for item in findings),
-            "warning_count": sum(item["severity"] == "warning" for item in findings),
-            "findings": findings}
+            "warning_count": len(warnings),
+            "findings": findings, "suggestions": warnings}
 
 def drift_guard(original: str, rewritten: str) -> dict[str, Any]:
     def norm_unit(unit: str) -> str:
