@@ -1,49 +1,32 @@
 from __future__ import annotations
 
 import re
-from typing import Any, cast
+from typing import Any
 from core.errors import InvalidInputError
 from core.models import ActorContext, Scope
 from core.services.workbench.repository import StaleRevisionError, iso, json_dump, json_load, new_id, next_source_version, source_key
-from .risk import _DeviationBase, _FLAG_VERDICT, _build_rich_spans, _match_status, _norm, _risk_status, _sanitize_pipe_artifacts, _strip_response_style
+from .calibration import (
+    assess_text_claims,
+    extract_model_codes,
+    extract_model_pairs,
+    extract_quantity_claims,
+)
+from .risk import _DeviationBase, _FLAG_VERDICT, _match_status, _norm, _risk_status
 
 _IMPORT_PENDING_MARK_RE = re.compile(r"待补|待核实|待提供|缺证|暂缺|未提供|未体现")
-_QTY_UNIT_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(Tbps|Gbps|Mbps|IOPS|Mpps|TB|GB|MB|PB|GE|ms|μs|us|KW|MW|kW|GHz|MHz|Hz|W|V|A|核|路|口|端口|台|套|年|个月|天|小时|%|s)(?![A-Za-z])",
-    re.I,
-)
-_UNIT_DIM_FACTOR: dict[str, tuple[str, float]] = {
-    "mb": ("cap", 1.0), "gb": ("cap", 1024.0), "tb": ("cap", 1024.0 ** 2), "pb": ("cap", 1024.0 ** 3),
-    "mbps": ("rate", 1.0), "gbps": ("rate", 1000.0), "tbps": ("rate", 1000.0 ** 2),
-    "μs": ("time", 0.001), "us": ("time", 0.001), "ms": ("time", 1.0), "s": ("time", 1000.0),
-    "w": ("power", 1.0), "kw": ("power", 1000.0), "mw": ("power", 1000.0 ** 2),
-    "hz": ("freq", 1.0), "mhz": ("freq", 1000.0 ** 2), "ghz": ("freq", 1000.0 ** 3),
-}
-_BARE_MODEL_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]{2,6}[-_]?\d{3,}[A-Za-z0-9]*)(?![A-Za-z0-9_])")
-_LABEL_MODEL_RE = re.compile(r"(?:产品型号|设备型号|规格型号|型号|model)\s*[:：为]?\s*([A-Za-z0-9][A-Za-z0-9._\-]{1,30})", re.I)
-_STD_PREFIXES = frozenset({"gb", "gbt", "iso", "iec", "ieee", "itu", "rfc", "ansi"})
+_LEGACY_DIM = {"binary_storage": "cap", "bitrate": "rate", "duration": "time", "power": "power", "frequency": "freq"}
+_LEGACY_OP = {">=": "min", ">": "min", "<=": "max", "<": "max", "=": "eq"}
 
 
 def _canon_quantities(text: str) -> list[tuple[float, str, str]]:
-    out: list[tuple[float, str, str]] = []
-    for val, unit, op in _quantities(text):
-        dim, factor = _UNIT_DIM_FACTOR.get(unit.casefold(), (unit.casefold(), 1.0))
-        out.append((val * factor, dim, op))
-    return out
+    return [
+        (float(c["value"]), _LEGACY_DIM.get(str(c["family"]), str(c["family"])), _LEGACY_OP.get(str(c["op"]), "eq"))
+        for c in extract_quantity_claims(text)
+    ]
 
 
 def _model_codes(text: str) -> set[str]:
-    codes: set[str] = set()
-    raw_tokens = [m.group(1) for m in _LABEL_MODEL_RE.finditer(str(text or ""))]
-    raw_tokens += [m.group(1) for m in _BARE_MODEL_RE.finditer(str(text or ""))]
-    for tok in raw_tokens:
-        letters = re.match(r"[A-Za-z]+", tok)
-        if letters and letters.group(0).casefold() in _STD_PREFIXES:
-            continue
-        code = re.sub(r"[\s_\-]", "", tok).casefold()
-        if code:
-            codes.add(code)
-    return codes
+    return extract_model_codes(text)
 _STD_IMPORT_HEADERS = frozenset({
     "序号", "项次", "招标条款路径与标记", "招标要求", "我方应答", "投标响应", "投标规格", "招标规格",
     "偏离情况", "偏离说明", "投标文件章节及条款号",
@@ -94,35 +77,44 @@ def _align_import_spans(parts: list[tuple[str, bool]], target: str) -> list[dict
 
 
 def _quantities(text: str) -> list[tuple[float, str, str]]:
-    out: list[tuple[float, str, str]] = []
-    for m in _QTY_UNIT_RE.finditer(str(text or "")):
-        prefix = text[max(0, m.start() - 5):m.start()]
-        op = "min" if re.search(r"[≥>]|至少|不低于|不少于|以上", prefix) else (
-            "max" if re.search(r"[≤<]|至多|不超过|不高于|以内|最高", prefix) else "eq"
-        )
-        out.append((float(m.group(1)), m.group(2).casefold(), op))
-    return out
+    return [
+        (float(c["raw_value"]), str(c["raw_unit"]).casefold(), _LEGACY_OP.get(str(c["op"]), "eq"))
+        for c in extract_quantity_claims(text)
+    ]
+
+
+def _response_evidence_report(new_text: str, evidence_texts: list[str], evidence_models: list[str]) -> dict[str, Any]:
+    ev_model_codes: set[str] = set()
+    for model in evidence_models:
+        if str(model or "").strip():
+            ev_model_codes |= extract_model_codes(str(model))
+    if ev_model_codes:
+        response_codes = extract_model_codes(new_text)
+        extra = response_codes - ev_model_codes
+        if extra:
+            disp = next((d for d, c in extract_model_pairs(new_text) if c in extra), next(iter(extra)))
+            return {
+                "conflict": True,
+                "code": "model_mismatch",
+                "reason": f"应答型号 {disp} 与现有原厂证据型号不一致，不能把其他型号的证明用在当前型号上",
+                "user_message": (
+                    f"你填写的应答中型号（{disp}）与现有原厂证据中的型号不一致，不能把其他型号的证明用在当前型号上，本次保持待核；"
+                    "请核对并改为与证据一致的型号，或补充对应型号的原厂证明材料后再解除待核。"
+                ),
+            }
+    assessment = assess_text_claims(new_text, evidence_texts)
+    if not assessment["ok"]:
+        return {
+            "conflict": True,
+            "code": str(assessment["code"]),
+            "reason": str(assessment["reason"]),
+            "user_message": str(assessment["user_message"]),
+        }
+    return {"conflict": False, "code": "none", "reason": "", "user_message": ""}
 
 
 def _response_evidence_conflict(new_text: str, evidence_texts: list[str], evidence_models: list[str]) -> bool:
-    ev_by_dim: dict[str, list[tuple[float, str]]] = {}
-    for text in evidence_texts:
-        for val, dim, op in _canon_quantities(text):
-            ev_by_dim.setdefault(dim, []).append((val, op))
-    for val, dim, _op in _canon_quantities(new_text):
-        evs = ev_by_dim.get(dim)
-        if not evs:
-            continue
-        ok = any(
-            (ev_op == "min" and val >= ev_val - 1e-9)
-            or (ev_op == "max" and val <= ev_val + 1e-9)
-            or abs(val - ev_val) < 1e-9
-            for ev_val, ev_op in evs
-        )
-        if not ok:
-            return True
-    ev_model_codes = {re.sub(r"[\s_\-]", "", str(em)).casefold() for em in evidence_models if str(em or "").strip()}
-    return bool(ev_model_codes and (_model_codes(new_text) - ev_model_codes))
+    return bool(_response_evidence_report(new_text, evidence_texts, evidence_models)["conflict"])
 
 
 def col_fallback(headers: list[str], *tokens: str, exclude: tuple[str, ...] = (), avoid: Any = ()) -> int | None:
@@ -581,37 +573,6 @@ class _DeviationImportEditedMixin(_DeviationBase):
             )
             return receipt
 
-    @staticmethod
-    def _row_marker(row: dict[str, Any]) -> str:
-        marker = str(row.get("original_marker") or row.get("marker") or "").strip()
-        if marker in {"★", "▲", "#", "＃"}:
-            return "#" if marker == "＃" else marker
-        level = str(row.get("importance_level") or row.get("level") or "")
-        if level == "star_disqualify":
-            return "★"
-        if level == "triangle_key":
-            return "▲"
-        return ""
-
-    @staticmethod
-    def _rich_text_for_answer(answer: str, spans: list[dict[str, Any]] | None, quote: str = "") -> Any:
-        from openpyxl.cell.rich_text import CellRichText, TextBlock
-        from openpyxl.cell.text import InlineFont
-
-        clean_answer = _strip_response_style(_sanitize_pipe_artifacts(answer))
-        spans = list(spans or [])
-        if not spans or "".join(str(item.get("text") or "") for item in spans) != clean_answer:
-            spans = _build_rich_spans(clean_answer, quote=quote)
-        if len(spans) == 1 and spans[0].get("color") != "red":
-            return clean_answer
-        blocks = []
-        for span in spans:
-            color = "FFFF0000" if str(span.get("color") or "").lower() == "red" else "FF000000"
-            blocks.append(
-                TextBlock(InlineFont(rFont="微软雅黑", sz=10, color=cast(Any, color)), str(span.get("text") or ""))
-            )
-        return CellRichText(*blocks)
-
     def import_edited_xlsx(self, scope: Scope, actor: ActorContext, *, filename: str,
                            data: bytes, confirmation_id: str | None = None) -> dict[str, Any]:
         """Import a human-edited deviation xlsx and lock only changed rows."""
@@ -975,8 +936,7 @@ class _DeviationImportEditedMixin(_DeviationBase):
                 evidence_revoked = had_evidence_refs and not active_ev
                 evidence_sufficient = bool(active_ev)
                 current_readiness = str(
-                    matched["readiness"] or body_json.get("readiness_color")
-                    or ("black_ready" if evidence_ids else "red_pending")
+                    matched["readiness"] or body_json.get("readiness_color") or "red_pending"
                 )
                 current_red_reason = body_json.get("red_reason")
                 raw_spans = body_json.get("rich_spans")
@@ -992,17 +952,29 @@ class _DeviationImportEditedMixin(_DeviationBase):
                 red_texts = [str(s.get("text") or "") for s in import_spans if s.get("color") == "red"]
                 pending_red = bool(red_texts) and any(_IMPORT_PENDING_MARK_RE.search(t) for t in red_texts)
                 pending_text = response_changed and bool(_IMPORT_PENDING_MARK_RE.search(new_response))
-                num_conflict = response_changed and bool(active_ev) and _response_evidence_conflict(new_response, ev_texts, ev_models)
+                conflict_report = (
+                    _response_evidence_report(new_response, ev_texts, ev_models)
+                    if response_changed and bool(active_ev) else
+                    {"conflict": False, "code": "none", "reason": "", "user_message": ""}
+                )
+                num_conflict = bool(conflict_report["conflict"])
                 why_red = (
-                    "修改后的数值、单位或型号与现有原厂证据不一致（已按同量纲换算核对）" if num_conflict
+                    str(conflict_report["reason"]) if num_conflict
                     else "修改后的内容仍标有待补说明" if (pending_red or pending_text)
                     else ""
                 )
-                force_red_msg = (
-                    f"{why_red}，已保留你的修改并维持红字待核，不会转为无偏离黑字；"
-                    "请核对参数数值、单位与型号是否和原厂证明一致，或补充对应原厂证明后再解除待核。"
-                    if (pending_red or pending_text or num_conflict) else ""
-                )
+                if num_conflict:
+                    force_red_msg = (
+                        f"{conflict_report['user_message']}"
+                        "已保留你的修改并维持红字待核，不会转为无偏离黑字；请按上述提示核对或补充原厂证明后再解除待核。"
+                    )
+                elif pending_red or pending_text:
+                    force_red_msg = (
+                        f"{why_red}，已保留你的修改并维持红字待核，不会转为无偏离黑字；"
+                        "请核对参数数值、单位与型号是否和原厂证明一致，或补充对应原厂证明后再解除待核。"
+                    )
+                else:
+                    force_red_msg = ""
                 if response_cleared:
                     readiness = "red_pending"
                     red_reason = "应答已清空，待补充有效应答"
@@ -1032,10 +1004,6 @@ class _DeviationImportEditedMixin(_DeviationBase):
                         readiness = "black_ready"
                         red_reason = None
                         spans = spans_for(new_response, None if response_changed else raw_spans, "black")
-                elif current_readiness == "black_ready" and not had_evidence_refs:
-                    readiness = "black_ready"
-                    red_reason = None
-                    spans = spans_for(new_response, None if response_changed else raw_spans, "black")
                 else:
                     readiness = current_readiness if current_readiness in {"red_pending", "needs_vendor_confirm"} else "red_pending"
                     red_reason = current_red_reason or "缺可复核证据，待补证"

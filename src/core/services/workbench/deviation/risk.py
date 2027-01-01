@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Any, cast
 from core.models import Scope
 from core.services.workbench.common import LEVELS
+from .calibration import claim_supported_by_evidence, extract_quantity_claims
 
 """V1.2 deviation SQL projection, row lifecycle and review workflow."""
 
@@ -741,45 +742,33 @@ def _risk_status(source_text: str, requirement_text: str, status: str, details: 
         return "shrinkage"
     if details or "缩水" in _norm(summary):
         return "shrinkage"
-    req_conds = _risk_quantified_conditions_bound(requirement_text)
-    src_conds = _risk_quantified_conditions_bound(source_text)
-    req_bounds: dict[tuple[str, str], tuple[float | None, float | None]] = {}
-    for val, unit, bound, metric in req_conds:
-        key = (unit, metric)
-        cur_min, cur_max = req_bounds.get(key, (None, None))
-        if bound == "upper":
-            cur_max = val if cur_max is None else min(cur_max, val)
-        else:
-            cur_min = val if cur_min is None else max(cur_min, val)
-        req_bounds[key] = (cur_min, cur_max)
-    src_by_unit: dict[str, list[tuple[float, str, str]]] = {}
-    for val, unit, bound, metric in src_conds:
-        src_by_unit.setdefault(unit, []).append((val, bound, metric))
+    req_claims = extract_quantity_claims(requirement_text)
+    src_claims = extract_quantity_claims(source_text)
     missing_quantified = False
-    for (unit, req_metric), (min_req, max_req) in req_bounds.items():
-        entries = src_by_unit.get(unit, [])
-        if not entries:
-            missing_quantified = True
-            continue
-        if req_metric:
-            same_entries = [(sv, sb, sm) for sv, sb, sm in entries if sm == req_metric]
-            if same_entries:
-                neg, miss = _eval_bound_entries(same_entries, min_req, max_req, check_effective=False)
-                if neg:
-                    return "negative_deviation"
-                if miss:
-                    missing_quantified = True
-            else:
-                neg, _ = _eval_bound_entries(entries, min_req, max_req, check_effective=False)
-                if neg:
-                    return "negative_deviation"
+    for req_claim in req_claims:
+        target = dict(req_claim)
+        if target["op"] == "=":
+            target["op"] = ">="
+        metric = str(target.get("metric") or "")
+        if metric:
+            candidates = [sc for sc in src_claims if str(sc.get("metric") or "") == metric]
+            if not candidates:
                 missing_quantified = True
+                continue
         else:
-            neg, miss = _eval_bound_entries(entries, min_req, max_req, check_effective=True)
-            if neg:
-                return "negative_deviation"
-            if miss:
+            candidates = [sc for sc in src_claims if str(sc.get("family") or "") == str(target.get("family") or "")]
+            if not candidates:
                 missing_quantified = True
+                continue
+        if any(claim_supported_by_evidence(target, sc) for sc in candidates):
+            continue
+        if any(
+            str(sc.get("family") or "") == str(target.get("family") or "")
+            and str(sc.get("unit") or "") == str(target.get("unit") or "")
+            for sc in candidates
+        ):
+            return "negative_deviation"
+        missing_quantified = True
     if missing_quantified and status == "exact_match":
         return "partial"
     return status

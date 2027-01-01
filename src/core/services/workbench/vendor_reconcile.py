@@ -48,7 +48,7 @@ _KNOWN_UNITS = frozenset({
     "kb", "mb", "gb", "tb", "pb", "kib", "mib", "gib", "tib", "pib",
     "gflops", "tflops", "pflops", "pps", "kpps", "mpps", "gpps",
     "小时", "日", "工作日", "月", "年", "h", "d", "天",
-    "w", "kw", "mm", "cm", "m", "kg", "g", "u", "℃", "c", "db", "db(a)", "iops", "qps",
+    "w", "kw", "mw", "uw", "μw", "gw", "mm", "cm", "m", "kg", "g", "u", "℃", "c", "db", "db(a)", "iops", "qps",
     "v", "hz", "khz", "mhz", "ghz", "ms", "ns", "us", "s",
     "个", "台", "口", "路", "条", "对", "芯", "核", "根", "块", "项", "倍", "只", "套", "组", "位", "层",
     "%", "万", "万元", "亿",

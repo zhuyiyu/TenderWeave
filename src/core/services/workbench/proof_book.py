@@ -32,6 +32,13 @@ from core.contracts.receipt import anomaly, quality_gate_for
 from core.errors import ChecksBlockedError, InvalidInputError
 from core.grounding.pdf_bbox import WordBox, parse_bbox_layout
 from core.services.parsing.pdf_utils import PdfReader
+from core.services.workbench.deviation.calibration import (
+    assess_text_claims,
+    extract_model_codes,
+    extract_model_pairs,
+    extract_quantity_claims,
+    normalize_model_code,
+)
 
 Rect4 = tuple[float, float, float, float]
 DEFAULT_DPI = 200
@@ -524,7 +531,7 @@ def _is_checklist_or_label_only(text: str) -> bool:
         return True
     if _TITLE_SEG_RE.search(stripped):
         body = re.sub(r"^\s*(?:说明|注|备注)\s*[:：]\s*", "", stripped)
-        if body == stripped or not re.search(r"\d", body) or not _VALUE_HINT_RE.search(body):
+        if body == stripped or not _VALUE_HINT_RE.search(body):
             return True
     if "型号" in stripped:
         without_models = _MODEL_CODE_STRIP_RE.sub("", stripped)
@@ -532,7 +539,7 @@ def _is_checklist_or_label_only(text: str) -> bool:
             return True
     if _LIST_MARK_RE.match(stripped):
         without_models = _MODEL_CODE_STRIP_RE.sub("", stripped)
-        if not re.search(r"\d", without_models) or "型号" in stripped:
+        if "型号" in stripped or not _VALUE_HINT_RE.search(without_models):
             return True
     return False
 
@@ -548,10 +555,36 @@ def _clause_context(norm: str, start: int, end: int) -> tuple[str, int, int]:
     return norm[cstart:cend], start - cstart, end - cstart
 
 
+_ANCILLARY_AFTER_NEG_RE = re.compile(
+    r"(?:任何|额外)?(?:安装调试费|安装费|实施费|运输费|运费|税费|税|费用|培训费|差旅费|辅材费|耗材费|上门费|调试费|服务费|人工费|其他费用)"
+)
+
+
+def _effective_negations(text: str) -> list[re.Match[str]]:
+    """Clause-level negations excluding scope-limited fee exclusions (e.g. 不含安装费)."""
+    out: list[re.Match[str]] = []
+    for match in _NEGATION_RE.finditer(text):
+        token = match.group(0)
+        if token in {"不含", "不包含", "不涉及"} and _ANCILLARY_AFTER_NEG_RE.match(text[match.end():match.end() + 20]):
+            continue
+        out.append(match)
+    return out
+
+
+def _has_optional_claim(text: str) -> bool:
+    norm = _norm_search(text)
+    for match in _OPTIONAL_RE.finditer(norm):
+        prefix = norm[max(0, match.start() - 4):match.start()]
+        if re.search(r"(?:非|不是|并非|无需|无须|免|不)$", prefix):
+            continue
+        return True
+    return False
+
+
 def _hit_negated(seg: dict[str, Any], start: int, end: int) -> bool:
     """子句内绑定否定：前缀否定词向后绑定，后缀否定词仅在后接非新数值对象时向前绑定，不跨标点污染。"""
     text, s, e = _clause_context(str(seg["norm"]), start, end)
-    for match in _NEGATION_RE.finditer(text):
+    for match in _effective_negations(text):
         n0, n1 = match.span()
         if n1 <= s and s - n1 <= 14:
             return True
@@ -562,15 +595,15 @@ def _hit_negated(seg: dict[str, Any], start: int, end: int) -> bool:
 
 def _hit_optional(seg: dict[str, Any], start: int, end: int) -> bool:
     text, _s, _e = _clause_context(str(seg["norm"]), start, end)
-    return bool(_OPTIONAL_RE.search(text))
+    return _has_optional_claim(text)
 
 
 def _response_pending(text: str) -> bool:
-    return bool(_PENDING_RESPONSE_RE.search(_norm_search(text)))
+    return bool(_effective_negations(_norm_search(text)))
 
 
 def _response_optional(text: str) -> bool:
-    return bool(_OPTIONAL_RE.search(_norm_search(text)))
+    return _has_optional_claim(text)
 
 
 def _is_model_context_segment(seg: dict[str, Any]) -> bool:
@@ -783,54 +816,23 @@ _MODEL_LABEL_RE = re.compile(r"(?:产品型号|规格型号|设备型号|型号|
 _MODEL_LABEL_MARK_RE = re.compile(r"(?:产品型号|规格型号|设备型号|适用型号|型号|\bmodels?\b)", re.I)
 _MODEL_CODE_RE = re.compile(r"\b(?=[A-Za-z])[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)+\b|\b[A-Za-z]{1,8}\d{3,}[A-Za-z0-9]*\b", re.I)
 
+
 def _norm_model_code(text: str) -> str:
-    return re.sub(r"[\s\-_()（）]+", "", text).casefold()
-
-
-_PROOF_QTY_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(Tbps|Gbps|Mbps|IOPS|Mpps|TB|GB|MB|PB|GE|ms|μs|us|KW|MW|kW|GHz|MHz|Hz|W|V|A|核|路|口|端口|台|套|年|个月|天|小时|%|s)(?![A-Za-z])",
-    re.I,
-)
-_PROOF_QTY_FACTOR: dict[str, tuple[str, float]] = {
-    "mb": ("cap", 1.0), "gb": ("cap", 1024.0), "tb": ("cap", 1024.0 ** 2), "pb": ("cap", 1024.0 ** 3),
-    "mbps": ("rate", 1.0), "gbps": ("rate", 1000.0), "tbps": ("rate", 1000.0 ** 2),
-    "μs": ("time", 0.001), "us": ("time", 0.001), "ms": ("time", 1.0), "s": ("time", 1000.0),
-    "w": ("power", 1.0), "kw": ("power", 1000.0), "mw": ("power", 1000.0 ** 2),
-    "hz": ("freq", 1.0), "mhz": ("freq", 1000.0 ** 2), "ghz": ("freq", 1000.0 ** 3),
-}
-_PROOF_BARE_MODEL_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]{2,6}[-_]?\d{3,}[A-Za-z0-9]*)(?![A-Za-z0-9_])")
-_PROOF_LABEL_MODEL_RE = re.compile(r"(?:产品型号|设备型号|规格型号|型号|model)\s*[:：为]?\s*([A-Za-z0-9][A-Za-z0-9._\-]{1,30})", re.I)
-_PROOF_STD_PREFIXES = frozenset({"gb", "gbt", "iso", "iec", "ieee", "itu", "rfc", "ansi"})
+    return normalize_model_code(text)
 
 
 def _proof_quantities(text: str) -> list[tuple[float, str, str, str]]:
-    out: list[tuple[float, str, str, str]] = []
-    raw = str(text or "")
-    for m in _PROOF_QTY_RE.finditer(raw):
-        prefix = raw[max(0, m.start() - 5):m.start()]
-        op = "min" if re.search(r"[≥>]|至少|不低于|不少于|以上", prefix) else (
-            "max" if re.search(r"[≤<]|至多|不超过|不高于|以内|最高", prefix) else "eq"
-        )
-        unit = m.group(2).casefold()
-        dim, factor = _PROOF_QTY_FACTOR.get(unit, (unit, 1.0))
-        out.append((float(m.group(1)) * factor, dim, op, m.group(0).strip()))
-    return out
+    """Compatibility wrapper over the shared calibration claim extractor."""
+    dims = {"binary_storage": "cap", "bitrate": "rate", "duration": "time", "power": "power", "frequency": "freq"}
+    ops = {">=": "min", ">": "min", "<=": "max", "<": "max", "=": "eq"}
+    return [
+        (float(c["value"]), dims.get(str(c["family"]), str(c["family"])), ops.get(str(c["op"]), "eq"), str(c["display"]))
+        for c in extract_quantity_claims(text)
+    ]
 
 
 def _proof_model_pairs(text: str) -> list[tuple[str, str]]:
-    raw_tokens = [m.group(1) for m in _PROOF_LABEL_MODEL_RE.finditer(str(text or ""))]
-    raw_tokens += [m.group(1) for m in _PROOF_BARE_MODEL_RE.finditer(str(text or ""))]
-    out: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for tok in raw_tokens:
-        letters = re.match(r"[A-Za-z]+", tok)
-        if letters and letters.group(0).casefold() in _PROOF_STD_PREFIXES:
-            continue
-        code = _norm_model_code(tok)
-        if code and code not in seen:
-            seen.add(code)
-            out.append((tok, code))
-    return out
+    return extract_model_pairs(text)
 
 
 def _response_evidence_verdict(response: str, target_model: str, evidence_texts: Sequence[str]) -> tuple[str, str, str]:
@@ -839,8 +841,8 @@ def _response_evidence_verdict(response: str, target_model: str, evidence_texts:
     if not resp or _response_pending(resp) or _response_optional(resp):
         return "", "", ""
     t_code = _norm_model_code(target_model)
-    ev_codes = {code for txt in evidence_texts for _disp, code in _proof_model_pairs(txt)}
-    for disp, code in _proof_model_pairs(resp):
+    ev_codes = {code for txt in evidence_texts for code in extract_model_codes(txt)}
+    for disp, code in extract_model_pairs(resp):
         if code != t_code and code not in ev_codes:
             um = (
                 f"你填写的应答中型号（{disp}）与本次拟投型号及所引原厂资料页的型号（{target_model}）不一致，"
@@ -849,32 +851,9 @@ def _response_evidence_verdict(response: str, target_model: str, evidence_texts:
             )
             reason = f"应答填写型号 {disp} 与拟投型号及证据页型号 {target_model} 不一致，未通过一致性核验"
             return um, reason, "model_mismatch"
-    ev_by_dim: dict[str, list[tuple[float, str, str]]] = {}
-    for txt in evidence_texts:
-        for val, dim, op, disp in _proof_quantities(txt):
-            ev_by_dim.setdefault(dim, []).append((val, op, disp))
-    for val, dim, _op, disp in _proof_quantities(resp):
-        evs = ev_by_dim.get(dim)
-        if not evs:
-            um = (
-                f"你填写的应答数值/量纲（{disp}）在命中的原厂资料页证据中没有对应量纲参数可核实，不能标为已举证；"
-                "请核对应答中的数值与单位是否写自这份原厂资料，或补充包含该指标数值的原厂证明页后重新生成。"
-            )
-            return um, f"应答数值量纲 {disp} 未在所引原厂证据页中找到对应参数依据", "missing"
-        ok = any(
-            (ev_op == "min" and val >= ev_val - 1e-9)
-            or (ev_op == "max" and val <= ev_val + 1e-9)
-            or abs(val - ev_val) < 1e-9
-            for ev_val, ev_op, _disp in evs
-        )
-        if not ok:
-            ev_disp = "、".join(list(dict.fromkeys(d for _v, _o, d in evs))[:3])
-            um = (
-                f"你填写的应答数值/量纲（{disp}）与所引原厂资料页证据中的数值（{ev_disp}）不一致，"
-                "不能作为满足依据，本次暂不作已举证；请核对数值与单位换算（如时延单位换算、容量单位换算），"
-                "按原厂资料原文修正应答或补充对应证明后重新生成。"
-            )
-            return um, f"应答数值 {disp} 与原厂证据数值 {ev_disp} 冲突或口径不符", "missing"
+    assessment = assess_text_claims(resp, list(evidence_texts))
+    if not assessment["ok"]:
+        return str(assessment["user_message"]), str(assessment["reason"]), "missing"
     return "", "", ""
 
 def _model_groups(text: str) -> list[str]:
@@ -969,16 +948,6 @@ def _word_lines(words: Sequence[WordBox]) -> list[list[WordBox]]:
     lines.sort(key=lambda line: min((x.y1 + x.y2) / 2.0 for x in line))
     return [sorted(line, key=lambda x: x.x1) for line in lines]
 
-def _line_span_rect(line: Sequence[WordBox], start: int, end: int) -> Rect4:
-    offsets, pos = [0], 0
-    for w in line:
-        pos += len(w.text) + 1
-        offsets.append(pos - 1)
-    hit = [(w.x1, w.y1, w.x2, w.y2) for i, w in enumerate(line) if offsets[i] < end and offsets[i + 1] > start]
-    if not hit:
-        hit = [(line[0].x1, line[0].y1, line[-1].x2, line[-1].y2)]
-    return (min(r[0] for r in hit), min(r[1] for r in hit), max(r[2] for r in hit), max(r[3] for r in hit))
-
 def _words_span_rect(words: Sequence[WordBox], start: int, end: int) -> Rect4:
     offsets, pos = [0], 0
     for w in words:
@@ -1036,39 +1005,6 @@ def _model_mentions(words: Sequence[WordBox], target_model: str, other_scopes: S
     return t_mentions, o_mentions, o_labels
 
 
-def _single_rect_model_verdict(rect: Rect4, t_mentions: Sequence[Rect4], o_mentions: Sequence[Rect4], o_labels: Sequence[str], verdict: Mapping[str, Any]) -> tuple[str, list[str]]:
-    """Attribute one hit rect to its local governing model mention (target vs sibling block)."""
-    hx0, hy0, hx1, hy1 = rect
-
-    def score(mr: Rect4) -> tuple[float, float, float] | None:
-        if mr[1] > hy1:
-            return None  # mention starts below the keyword hit: not its governing header
-        dy = max(0.0, hy0 - mr[3])
-        dx = max(0.0, hx0 - mr[2], mr[0] - hx1)
-        return (dy + 0.5 * dx, dy, dx)
-
-    def below_score(mr: Rect4) -> tuple[float, float, float]:
-        dy = max(0.0, mr[1] - hy1)
-        dx = max(0.0, hx0 - mr[2], mr[0] - hx1)
-        return (dy + 0.5 * dx, dy, dx)
-
-    t_gov = [s for s in (score(mr) for mr in t_mentions) if s is not None and s[1] <= 160.0 and s[2] <= 340.0]
-    o_gov = [s for s in (score(mr) for mr in o_mentions) if s is not None and s[1] <= 160.0 and s[2] <= 340.0]
-    if t_gov or o_gov:
-        if not t_gov:
-            return ("mismatch", list(o_labels) or list(verdict.get("other_models", []))) if o_gov else ("unconfirmed", [])
-        t_best = min(s[0] for s in t_gov)
-        o_best = min((s[0] for s in o_gov), default=None)
-        if o_best is not None and o_best <= t_best + 0.5:
-            return "mismatch", list(o_labels) or list(verdict.get("other_models", []))
-        return "ok", []
-    # Weak fallback: only mentions below the hit (rare footnote-style labels); require close sole target.
-    t_below = [below_score(mr) for mr in t_mentions if below_score(mr)[1] <= 45.0]
-    if t_below and not o_mentions:
-        return "ok", []
-    return ("mismatch", list(o_labels)) if (verdict.get("page_mismatch") and o_mentions) else ("unconfirmed", [])
-
-
 def _hit_local_model_verdict(words: Sequence[WordBox], kw_occ: Sequence[tuple[str, Sequence[tuple[Rect4, Sequence[Rect4]]]]], target_model: str, other_scopes: Sequence[str], verdict: Mapping[str, Any]) -> tuple[str, list[str], list[Rect4], list[Rect4]]:
     """Verify target model column/block, indicator and value in one local visual context; reject headings, checklists and negation."""
     kws = [str(kw) for kw, _ in kw_occ]
@@ -1097,6 +1033,8 @@ def _hit_local_model_verdict(words: Sequence[WordBox], kw_occ: Sequence[tuple[st
     seg_models: dict[int, tuple[list[Rect4], list[Rect4], list[str]]] = {}
     all_occ: dict[str, list[dict[str, Any]]] = {}
     optional_kws: set[str] = set()
+    optional_rects: list[Rect4] = []
+    optional_ink: list[Rect4] = []
     for kw in kws:
         nk = _norm_search(kw)
         found: list[dict[str, Any]] = []
@@ -1145,6 +1083,8 @@ def _hit_local_model_verdict(words: Sequence[WordBox], kw_occ: Sequence[tuple[st
             if _hit_optional(seg, occ["start"], occ["end"]):
                 if attribution in {"target", "row_label"}:
                     optional_kws.add(kw)
+                    optional_rects.append(occ["rect"])
+                    optional_ink.extend(occ["tokens"])
                 continue
             found.append({"rect": occ["rect"], "tokens": occ["tokens"], "seg_y": seg["y"], "attribution": attribution, "gov": gov_id, "kw": kw, "value": bool(_VALUE_HINT_RE.search(kw)), "other_labels": other_labels})
         all_occ[kw] = found
@@ -1158,12 +1098,12 @@ def _hit_local_model_verdict(words: Sequence[WordBox], kw_occ: Sequence[tuple[st
                     labels.extend(o["other_labels"])
         return "mismatch", list(dict.fromkeys(labels)) or list(verdict.get("other_models", [])), [], []
     if any(not target_or_label[kw] for kw in kws):
-        return ("optional" if optional_kws else "missing"), [], [], []
+        return ("optional" if optional_kws else "missing"), [], (optional_rects if optional_kws else []), (optional_ink if optional_kws else [])
     chosen: list[dict[str, Any]] = []
     if table_mode:
         target_occs = [o for kw in kws for o in all_occ[kw] if o["attribution"] == "target"]
         if not target_occs:
-            return "missing", [], [], []
+            return ("optional" if optional_kws else "missing"), [], (optional_rects if optional_kws else []), (optional_ink if optional_kws else [])
         rows: list[float] = []
         for y in sorted(o["seg_y"] for o in target_occs):
             if not rows or abs(y - rows[-1]) > 4.0:
@@ -1220,7 +1160,7 @@ def _hit_local_model_verdict(words: Sequence[WordBox], kw_occ: Sequence[tuple[st
             if chosen:
                 break
     if not chosen:
-        return ("optional" if optional_kws else "missing"), [], [], []
+        return ("optional" if optional_kws else "missing"), [], (optional_rects if optional_kws else []), (optional_ink if optional_kws else [])
     chosen_rects: list[Rect4] = []
     chosen_ink: list[Rect4] = []
     seen_rects: set[tuple[float, float, float, float]] = set()
@@ -1277,12 +1217,15 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
     required_texts, pending_expected, has_matching = [chapter, target_model], 0, any(s["model_ok"] for s in sources)
     for it in items:
         iid, req = str(it["id"]), str(it["requirement"])
+        orig_resp = str(it["response"] or "").strip()
         kw_hits, series_hits, mismatch_hits, page_mm_hits, page_other_labels, unconfirmed_pages = [], [], [], [], [], []
         local_mm = False
         local_optional = False
-        response_pending = _response_pending(str(it["response"]))
-        response_optional = _response_optional(str(it["response"]))
+        response_pending = _response_pending(orig_resp)
+        response_optional = _response_optional(orig_resp)
         local_missing = response_pending
+        optional_candidates: list[tuple[dict[str, Any], int, Sequence[Rect4], Sequence[Rect4]]] = []
+        disputed_candidates: list[tuple[dict[str, Any], int, Sequence[Rect4], Sequence[Rect4]]] = []
         for s in sources:
             hlist = hits_by_src[int(s["index"])][iid]
             if not hlist:
@@ -1296,12 +1239,14 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
                 if verdict["page_mismatch"]:
                     page_mm_hits.append(h)
                     page_other_labels.extend(verdict["other_models"])
+                    disputed_candidates.append((s, pno, h["rects"], h["ink_rects"]))
                 elif s["value_scope"] == "actual":
                     if response_pending:
                         local_missing = True
                         continue
                     if response_optional:
                         local_optional = True
+                        optional_candidates.append((s, pno, h["rects"], h["ink_rects"]))
                         continue
                     local_dec, local_labels, local_rects, local_ink = _hit_local_model_verdict(words_by_src[s_idx].get(pno, []), h["kw_occ"], target_model, s["other_scopes"], verdict)
                     if local_dec == "ok":
@@ -1310,20 +1255,25 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
                         local_mm = True
                         page_mm_hits.append(h)
                         page_other_labels.extend(local_labels or ["非目标型号"])
+                        disputed_candidates.append((s, pno, local_rects or h["rects"], local_ink or h["ink_rects"]))
                     elif local_dec == "optional":
                         local_optional = True
+                        optional_candidates.append((s, pno, local_rects or h["rects"], local_ink or h["ink_rects"]))
                     elif local_dec == "missing":
                         local_missing = True
                     else:
                         unconfirmed_pages.append(pno)
+                        disputed_candidates.append((s, pno, h["rects"], h["ink_rects"]))
                 else:
                     series_hits.append((s, pno, h["rects"], h["ink_rects"]))
+        if response_optional and not local_optional and not local_mm and not kw_hits:
+            local_optional = True
         chosen: list[tuple[dict[str, Any], int, Sequence[Rect4], Sequence[Rect4]]] = []
         uninked_downgrade, page_level_mm, model_ev_missing = False, False, False
         optional_missing = False
         response_conflict_um = response_conflict_reason = ""
         if kw_hits:
-            status, conclusion, resp, chosen = "verified", "已举证（匹配型号实配来源）", str(it["response"]) or "满足（详见下方匹配型号原文红框截图）。", kw_hits[:4]
+            status, conclusion, resp, chosen = "verified", "已举证（匹配型号实配来源）", orig_resp, kw_hits[:4]
             hit_pages = {(int(s["index"]), pno) for s, pno, _r, _i in kw_hits}
             hit_ev_texts = [
                 "\n".join(" ".join(w.text for w in line) for line in _word_lines(words_by_src[s_idx].get(pno, [])))
@@ -1357,6 +1307,19 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
             shot = _render_redbox_png(src_info["path"], page_no, src_info["metas"][page_no - 1], words_by_src[s_idx].get(page_no, []), hit_rects, dpi, ink_rects=hit_ink)
             if shot["bbox_has_ink"] and shot["png"] is not None:
                 shots.append((src_info, page_no, shot))
+        disputed_only = bool((page_level_mm or local_mm or model_ev_missing) and status in {"missing", "model_mismatch"})
+        if optional_missing and not shots:
+            for src_info, page_no, hit_rects, hit_ink in optional_candidates[:3]:
+                s_idx = int(src_info["index"])
+                shot = _render_redbox_png(src_info["path"], page_no, src_info["metas"][page_no - 1], words_by_src[s_idx].get(page_no, []), hit_rects, dpi, ink_rects=hit_ink)
+                if shot["bbox_has_ink"] and shot["png"] is not None:
+                    shots.append((src_info, page_no, shot))
+        if disputed_only and not shots:
+            for src_info, page_no, hit_rects, hit_ink in disputed_candidates[:3]:
+                s_idx = int(src_info["index"])
+                shot = _render_redbox_png(src_info["path"], page_no, src_info["metas"][page_no - 1], words_by_src[s_idx].get(page_no, []), hit_rects, dpi, ink_rects=hit_ink)
+                if shot["bbox_has_ink"] and shot["png"] is not None:
+                    shots.append((src_info, page_no, shot))
         if status in {"verified", "series_max_only"} and not shots:
             uninked_downgrade = True
             status, conclusion, resp = "missing", "待补充", "待补充"
@@ -1370,10 +1333,20 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
             matched_model_evidence.append({"item_id": iid, **rec})
         bbox_has_ink = bool(shots)
         screenshots_meta = [{k: shot[k] for k in ("width_px", "height_px", "dpi", "sha256", "bbox_in_bounds", "bbox_has_ink")} | {"pdf": src_info["pdf"], "label": src_info["label"], "page": page_no} for src_info, page_no, shot in shots]
-        entry: dict[str, Any] = {"id": iid, "requirement": req, "status": status, "conclusion": conclusion, "response": resp, "keywords": it["keywords"], "screenshots": screenshots_meta, "bbox_in_bounds": bool(all(shot["bbox_in_bounds"] for _, _, shot in shots)), "bbox_has_ink": bbox_has_ink, "matched_model_evidence": item_model_ev}
+        entry: dict[str, Any] = {
+            "id": iid, "requirement": req, "status": status, "conclusion": conclusion,
+            "response": resp, "original_response": orig_resp,
+            "suggested_response": resp if status in {"verified", "series_max_only"} else "待补充",
+            "verification_note": conclusion,
+            "keywords": it["keywords"], "screenshots": screenshots_meta,
+            "candidate_only": bool((optional_missing or disputed_only) and shots),
+            "bbox_in_bounds": bool(all(shot["bbox_in_bounds"] for _, _, shot in shots)),
+            "bbox_has_ink": bbox_has_ink, "matched_model_evidence": item_model_ev,
+        }
         docx.add_paragraph(f"{iid}  {req}", style="Heading 1")
-        for line in (f"要求：{req}", f"应答：{resp}"):
-            docx.add_paragraph(line)
+        docx.add_paragraph(f"要求：{req}")
+        docx.add_paragraph(f"原答：{orig_resp or '（空）'}")
+        docx.add_paragraph(f"建议答：{resp or '（空，请按原厂原文填写）'}")
         cp = docx.add_paragraph(conclusion)
         cp.runs[0].font.bold = True
         if status in {"missing", "model_mismatch"}:
@@ -1419,7 +1392,7 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
             user_message = response_conflict_um
             notices.append(f"{iid} 应答与原厂证据不一致：{user_message}")
         elif optional_missing:
-            user_message = "彩页标明该项为选配，请确认本次报价是否已包含实配。当前未核实到本次实配证据，暂不判为已满足；建议核对报价配置清单，或补充原厂确认的本次实配证明。"
+            user_message = "资料或应答说明该项属于选配/待确认项，已附候选位置截图供你核对，但不能算作本次实配已满足；请对照报价清单确认是否已包含，并补充能证明本次实配的原厂材料。"
             notices.append(f"{iid} 选配未核实：{user_message}")
         elif status == "missing":
             if response_pending:
@@ -1437,7 +1410,7 @@ def build_tech_proof(spec: Mapping[str, Any] | str | Path, out: str | Path, *, d
         if uninked_downgrade:
             notices.append(f"{iid} 原渲染图目标框内无可见文字墨迹（bbox_has_ink=false），未计入已举证，降级为待补充。")
         for src_info, page_no, shot in shots:
-            cap = docx.add_paragraph(f"来源：{src_info['label']}（{src_info['pdf']}）第 {page_no} 页" + ("（系列上限说明（非本次实配承诺））" if status == "series_max_only" else ""))
+            cap = docx.add_paragraph(f"来源：{src_info['label']}（{src_info['pdf']}）第 {page_no} 页" + ("（系列上限说明（非本次实配承诺））" if status == "series_max_only" else ("（候选位置，选配/争议项未核实为本次实配）" if (optional_missing or disputed_only) else "")))
             cap.paragraph_format.keep_with_next, cap.paragraph_format.space_after = True, Pt(0)
             _add_picture(docx, shot["png"], round(max(30.0, min(162.0, 212.0 * shot["width_px"] / max(shot["height_px"], 1))), 2))
             expected_boxes.append(shot["drawn_boxes"])

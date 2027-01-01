@@ -85,9 +85,8 @@ class _DeviationCrudMixin(_DeviationBase):
         if owner is None:
             owner = "bidder"
         verdict = body.get("verdict") or history["verdict"] or "unfilled"
-        readiness = body.get("readiness_color") or (
-            "black_ready" if history["evidence_ids_json"] not in {"", "[]"} else "red_pending"
-        )
+        # Evidence ID presence alone never proves support; missing explicit state starts red.
+        readiness = body.get("readiness_color") or "red_pending"
         deleted_at = body.get("deleted_at")
         is_deleted = bool(deleted_at or body.get("merged_into"))
         display_order = int(body.get("display_order") or 999999)
@@ -746,12 +745,8 @@ class _DeviationCrudMixin(_DeviationBase):
         return value if value in _FLAG_VERDICT else None, mapped or "unfilled"
 
     def _black_allowed(self, requirement_text: str, response_text: str, evidence_ids: list[str] | None) -> bool:
-        if evidence_ids:
-            return True
-        product = any(
-            word in requirement_text for word in ("设备", "产品", "参数", "型号", "授权", "BOM", "彩页", "检测", "原厂")
-        )
-        return bool(response_text.strip()) and not product
+        """Black-ready needs real evidence refs; product-word heuristics never exempt verification."""
+        return bool(str(response_text or "").strip()) and any(str(x).strip() for x in (evidence_ids or []))
 
     def create_row(self, scope: Scope, actor: ActorContext, body: Any) -> dict[str, Any]:
         request = body.model_dump(mode="json") if hasattr(body, "model_dump") else dict(body)

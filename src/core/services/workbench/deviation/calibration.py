@@ -41,99 +41,425 @@ class NormalizedQuantity:
         return getattr(self, key, default)
 
 
-_BITRATE = {
-    "bps": 1e-6,
-    "kbps": 1e-3,
-    "mbps": 1.0,
-    "gbps": 1000.0,
-    "tbps": 1_000_000.0,
-    "千兆": 1000.0,
-    "万兆": 10_000.0,
-    "百g": 100_000.0,
-    "百兆": 100.0,
-    "m/s": 8.0,
-    "mb/s": 8.0,
-    "kb/s": 0.008,
-    "gb/s": 8000.0,
+# --- P2 shared quantity/metric/model comparison protocol -------------------
+# SI decimal prefixes (bitrate/frequency/power use k=1000, M=1e6, G=1e9, T=1e12).
+# ICT storage keeps the document convention KB/MB/GB/TB/PB = 1024^n (and KiB/TiB = 1024^n).
+# Duration is normalized to milliseconds; calendar day is 24h while working day is 8h.
+# SI case matters: mW is milliwatt (1e-3 W) while MW is megawatt (1e6 W).
+_UNIT_TABLE: dict[str, tuple[str, float, str]] = {
+    "ms": ("duration", 1.0, "ms"),
+    "μs": ("duration", 0.001, "ms"),
+    "us": ("duration", 0.001, "ms"),
+    "s": ("duration", 1000.0, "ms"),
+    "分钟": ("duration", 60_000.0, "ms"),
+    "min": ("duration", 60_000.0, "ms"),
+    "小时": ("duration", 3_600_000.0, "ms"),
+    "h": ("duration", 3_600_000.0, "ms"),
+    "天": ("duration", 86_400_000.0, "ms"),
+    "日": ("duration", 86_400_000.0, "ms"),
+    "d": ("duration", 86_400_000.0, "ms"),
+    "工作日": ("duration", 28_800_000.0, "ms"),
+    "个月": ("duration", 2_592_000_000.0, "ms"),
+    "月": ("duration", 2_592_000_000.0, "ms"),
+    "年": ("duration", 31_536_000_000.0, "ms"),
+    "bps": ("bitrate", 1e-6, "Mbps"),
+    "kbps": ("bitrate", 1e-3, "Mbps"),
+    "Mbps": ("bitrate", 1.0, "Mbps"),
+    "Gbps": ("bitrate", 1000.0, "Mbps"),
+    "Tbps": ("bitrate", 1_000_000.0, "Mbps"),
+    "kb/s": ("bitrate", 0.008, "Mbps"),
+    "mb/s": ("bitrate", 8.0, "Mbps"),
+    "MB/s": ("bitrate", 8.0, "Mbps"),
+    "gb/s": ("bitrate", 8000.0, "Mbps"),
+    "GB/s": ("bitrate", 8000.0, "Mbps"),
+    "B": ("binary_storage", 1.0, "bytes"),
+    "KB": ("binary_storage", 1024.0, "bytes"),
+    "MB": ("binary_storage", 1024.0 ** 2, "bytes"),
+    "GB": ("binary_storage", 1024.0 ** 3, "bytes"),
+    "TB": ("binary_storage", 1024.0 ** 4, "bytes"),
+    "PB": ("binary_storage", 1024.0 ** 5, "bytes"),
+    "KiB": ("binary_storage", 1024.0, "bytes"),
+    "MiB": ("binary_storage", 1024.0 ** 2, "bytes"),
+    "GiB": ("binary_storage", 1024.0 ** 3, "bytes"),
+    "TiB": ("binary_storage", 1024.0 ** 4, "bytes"),
+    "PiB": ("binary_storage", 1024.0 ** 5, "bytes"),
+    "mHz": ("frequency", 1e-3, "Hz"),
+    "Hz": ("frequency", 1.0, "Hz"),
+    "kHz": ("frequency", 1e3, "Hz"),
+    "MHz": ("frequency", 1e6, "Hz"),
+    "GHz": ("frequency", 1e9, "Hz"),
+    "μW": ("power", 1e-6, "W"),
+    "uW": ("power", 1e-6, "W"),
+    "mW": ("power", 1e-3, "W"),
+    "W": ("power", 1.0, "W"),
+    "kW": ("power", 1e3, "W"),
+    "MW": ("power", 1e6, "W"),
+    "GW": ("power", 1e9, "W"),
+    "GFLOPS": ("flops", 1.0, "GFLOPS"),
+    "TFLOPS": ("flops", 1000.0, "GFLOPS"),
+    "PFLOPS": ("flops", 1_000_000.0, "GFLOPS"),
+    "pps": ("pps", 1.0, "pps"),
+    "kpps": ("pps", 1e3, "pps"),
+    "Mpps": ("pps", 1e6, "pps"),
+    "Gpps": ("pps", 1e9, "pps"),
+    "mm": ("length", 1.0, "mm"),
+    "cm": ("length", 10.0, "mm"),
+    "m": ("length", 1000.0, "mm"),
+    "kg": ("weight", 1.0, "kg"),
+    "g": ("weight", 0.001, "kg"),
+    "V": ("voltage", 1.0, "V"),
+    "kV": ("voltage", 1000.0, "V"),
+    "A": ("current", 1.0, "A"),
+    "IOPS": ("iops", 1.0, "IOPS"),
+    "QPS": ("qps", 1.0, "QPS"),
+    "dB": ("level", 1.0, "dB"),
+    "dB(A)": ("level", 1.0, "dB(A)"),
+    "U": ("rack_u", 1.0, "U"),
+    "GE": ("ge", 1.0, "GE"),
+    "%": ("percent", 1.0, "%"),
+    "℃": ("temperature", 1.0, "℃"),
+    "万元": ("currency", 10000.0, "currency"),
+    "万": ("currency", 10000.0, "currency"),
+    "亿": ("currency", 100000000.0, "currency"),
+    "个": ("count:个", 1.0, "个"),
+    "台": ("count:台", 1.0, "台"),
+    "口": ("count:口", 1.0, "口"),
+    "端口": ("count:端口", 1.0, "端口"),
+    "路": ("count:路", 1.0, "路"),
+    "条": ("count:条", 1.0, "条"),
+    "对": ("count:对", 1.0, "对"),
+    "芯": ("count:芯", 1.0, "芯"),
+    "核": ("count:核", 1.0, "核"),
+    "根": ("count:根", 1.0, "根"),
+    "块": ("count:块", 1.0, "块"),
+    "项": ("count:项", 1.0, "项"),
+    "倍": ("count:倍", 1.0, "倍"),
+    "只": ("count:只", 1.0, "只"),
+    "套": ("count:套", 1.0, "套"),
+    "组": ("count:组", 1.0, "组"),
+    "位": ("count:位", 1.0, "位"),
+    "层": ("count:层", 1.0, "层"),
+    "张": ("count:张", 1.0, "张"),
+    "份": ("count:份", 1.0, "份"),
+    "人": ("count:人", 1.0, "人"),
+    "次": ("count:次", 1.0, "次"),
+    "颗": ("count:颗", 1.0, "颗"),
 }
-_STORAGE = {
-    "kb": 1e3,
-    "mb": 1e6,
-    "gb": 1e9,
-    "tb": 1e12,
-    "pb": 1e15,
-    "kib": 1024.0,
-    "mib": 1024.0**2,
-    "gib": 1024.0**3,
-    "tib": 1024.0**4,
-    "pib": 1024.0**5,
+_CF_COUNTS: dict[str, int] = {}
+for _unit_key in _UNIT_TABLE:
+    _CF_COUNTS[_unit_key.casefold()] = _CF_COUNTS.get(_unit_key.casefold(), 0) + 1
+_SAFE_CASEFOLD_UNITS: dict[str, str] = {
+    k.casefold(): k for k in _UNIT_TABLE if _CF_COUNTS.get(k.casefold()) == 1
 }
-_FLOPS = {"gflops": 1.0, "tflops": 1000.0, "pflops": 1_000_000.0}
-_PPS = {"pps": 1.0, "kpps": 1e3, "mpps": 1e6, "gpps": 1e9}
-_DURATION = {"小时": 1.0, "日": 24.0, "工作日": 24.0, "月": 720.0, "年": 8760.0, "h": 1.0, "d": 24.0}
-_POWER = {"w": 1.0, "kw": 1000.0}
-_LENGTH = {"mm": 1.0, "cm": 10.0, "m": 1000.0}
-_WEIGHT = {"kg": 1.0, "g": 0.001}
-_PLAIN = {
-    "u": "U",
-    "℃": "℃",
-    "c": "℃",
-    "db": "dB",
-    "db(a)": "dB",
-    "iops": "IOPS",
-    "qps": "QPS",
-    "年": "年",
-    "月": "月",
-    "日": "日",
-    "天": "日",
-}
-
-_NUM_RE = re.compile(
-    r"([-+]?\d+(?:\.\d+)?)\s*(%|℃|[A-Za-zμ/]+|千兆|万兆|百兆|百g|万元|万|亿|小时|工作日|年|月|日|天|u|U)?", re.I
+for _lower, _canon in {
+    "kb": "KB", "mb": "MB", "gb": "GB", "tb": "TB", "pb": "PB",
+    "kib": "KiB", "mib": "MiB", "gib": "GiB", "tib": "TiB", "pib": "PiB",
+    "gbps": "Gbps", "mbps": "Mbps", "tbps": "Tbps", "kbps": "kbps",
+    "hz": "Hz", "khz": "kHz", "ghz": "GHz",
+    "kw": "kW", "w": "W", "v": "V", "kv": "kV",
+    "db": "dB", "iops": "IOPS", "qps": "QPS",
+}.items():
+    _SAFE_CASEFOLD_UNITS.setdefault(_lower, _canon)
+_UNIT_ALTS = "|".join(
+    re.escape(u) for u in sorted(set(_UNIT_TABLE) | set(_SAFE_CASEFOLD_UNITS), key=len, reverse=True)
 )
+_QUANTITY_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.])(?P<num>[-+]?\d+(?:\.\d+)?)\s*(?P<unit>{_UNIT_ALTS})(?![A-Za-z0-9_])"
+)
+_CLAUSE_BOUNDARY_CHARS = "，,；;。！？!?\n\r"
+_METRIC_ALIASES: tuple[tuple[str, str], ...] = tuple(sorted({
+    "内存容量": "memory", "系统内存": "memory", "运行内存": "memory", "内存": "memory", "memory": "memory",
+    "硬盘容量": "disk", "磁盘容量": "disk", "硬盘": "disk", "磁盘": "disk", "disk": "disk",
+    "存储容量": "storage", "存储空间": "storage", "存储": "storage", "容量": "storage", "storage": "storage", "capacity": "storage",
+    "交换容量": "throughput", "背板带宽": "throughput", "吞吐量": "throughput", "吞吐": "throughput", "带宽": "throughput", "throughput": "throughput",
+    "时延": "latency", "延迟": "latency", "延时": "latency", "latency": "latency",
+    "功耗": "power", "功率": "power", "power": "power",
+    "端口数量": "ports", "端口数": "ports", "端口": "ports", "网口": "ports", "电口": "ports", "光口": "ports", "接口": "ports", "ports": "ports", "port": "ports",
+    "质保期": "warranty", "质保": "warranty", "保修": "warranty", "维保": "warranty", "warranty": "warranty",
+    "频率": "frequency", "主频": "frequency", "frequency": "frequency",
+    "温度": "temperature", "temperature": "temperature",
+    "并发连接数": "concurrency", "并发连接": "concurrency", "并发": "concurrency", "concurrency": "concurrency",
+    "新建连接数": "cps", "新建连接": "cps", "MTBF": "mtbf", "mtbf": "mtbf",
+    "尺寸": "dimension", "重量": "weight", "寿命": "lifetime", "电池": "battery", "续航": "battery",
+}.items(), key=lambda item: (-len(item[0]), item[0])))
+_PLAIN = {
+    "u": "U", "℃": "℃", "c": "℃", "db": "dB", "db(a)": "dB", "iops": "IOPS", "qps": "QPS",
+    "年": "年", "月": "月", "日": "日", "天": "日",
+}
+_NUM_RE = _QUANTITY_RE
+
+
+def _resolve_unit(raw_unit: str) -> tuple[str, float, str] | None:
+    key = str(raw_unit or "").strip()
+    if key in _UNIT_TABLE:
+        return _UNIT_TABLE[key]
+    canonical_key = _SAFE_CASEFOLD_UNITS.get(key.casefold())
+    if canonical_key is not None:
+        return _UNIT_TABLE[canonical_key]
+    return None
+
+
+def _clause_bounds(raw: str, start: int, end: int) -> tuple[int, int]:
+    left = max(raw.rfind(ch, 0, start) for ch in _CLAUSE_BOUNDARY_CHARS)
+    right = len(raw)
+    for ch in _CLAUSE_BOUNDARY_CHARS:
+        pos = raw.find(ch, end)
+        if pos >= 0:
+            right = min(right, pos)
+    return left + 1, right
+
+
+def _metric_for_span(raw: str, cstart: int, cend: int, start: int, end: int) -> tuple[str, str]:
+    wstart, wend = max(cstart, start - 28), min(cend, end + 28)
+    window = raw[wstart:wend]
+    rel_start, rel_end = start - wstart, end - wstart
+    best: tuple[int, int, int, int, str, str] | None = None
+    for alias, canonical in _METRIC_ALIASES:
+        if alias.isascii():
+            pattern = re.compile(rf"(?<![A-Za-z]){re.escape(alias)}(?![A-Za-z])", re.I)
+        else:
+            pattern = re.compile(re.escape(alias))
+        for match in pattern.finditer(window):
+            a, b = match.start(), match.end()
+            if a < rel_end and b > rel_start:
+                continue
+            if b <= rel_start:
+                dist, side = rel_start - b, 0
+            else:
+                dist, side = a - rel_end, 1
+            if dist > 24:
+                continue
+            cand = (dist, side, -len(alias), a)
+            if best is None or cand < best[:4]:
+                best = (*cand, alias, canonical)
+    if best is not None:
+        return str(best[5]), str(best[4])
+    return "", ""
+
+
+def _claim_operator(prefix: str, suffix: str) -> str:
+    pre = str(prefix or "")[-24:]
+    if re.search(r"不超过|不高于|不大于|至多|最多|小于等于|≤|<=|以内|以下|上限|最高", pre):
+        return "<="
+    if re.search(r"不低于|不少于|不小于|至少|大于等于|≥|>=|以上|下限|最低", pre):
+        return ">="
+    if re.search(r"小于|低于|<", pre):
+        return "<"
+    if re.search(r"大于|超过|高于|>", pre):
+        return ">"
+    tail = str(suffix or "")[:12]
+    if re.match(r"\s*(?:以上|及以上|或以上)", tail):
+        return ">="
+    if re.match(r"\s*(?:以下|及以下|或以下|以内)", tail):
+        return "<="
+    return "="
+
+
+def extract_quantity_claims(text: Any) -> list[dict[str, Any]]:
+    """Extract metric-bound quantity claims with explicit unit/operator/direction semantics."""
+    raw = str(text or "")
+    if not raw:
+        return []
+    claims: list[dict[str, Any]] = []
+    for match in _QUANTITY_RE.finditer(raw):
+        unit_key = str(match.group("unit") or "")
+        resolved = _resolve_unit(unit_key)
+        if resolved is None:
+            continue
+        family, factor, canonical_unit = resolved
+        try:
+            raw_value = float(str(match.group("num")).replace("+", ""))
+        except ValueError:
+            continue
+        start, end = match.span()
+        cstart, cend = _clause_bounds(raw, start, end)
+        metric, metric_label = _metric_for_span(raw, cstart, cend, start, end)
+        op = _claim_operator(raw[cstart:start], raw[end:cend])
+        claims.append({
+            "value": raw_value * factor,
+            "raw_value": raw_value,
+            "unit": canonical_unit,
+            "raw_unit": unit_key,
+            "family": family,
+            "op": op,
+            "raw": match.group(0).strip(),
+            "display": match.group(0).strip(),
+            "metric": metric,
+            "metric_label": metric_label,
+            "start": start,
+            "end": end,
+        })
+    return claims
+
+
+def _same_unit_compatible(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    if left["family"] != right["family"]:
+        return False
+    if left["family"].startswith(("count:", "plain")):
+        return left["unit"] == right["unit"]
+    return True
+
+
+def _value_close(left: float, right: float) -> bool:
+    return abs(left - right) <= max(1e-9, max(abs(left), abs(right)) * 1e-9)
+
+
+def claim_supported_by_evidence(claim: dict[str, Any], evidence: dict[str, Any]) -> bool:
+    """Return True only when the evidence fact provably supports the claimed exact/bounded value."""
+    if not _same_unit_compatible(claim, evidence):
+        return False
+    cval, c_op = float(claim["value"]), str(claim["op"] or "=")
+    eval_, e_op = float(evidence["value"]), str(evidence["op"] or "=")
+    if c_op == "=":
+        return e_op == "=" and _value_close(cval, eval_)
+    if c_op == ">=":
+        return e_op in {"=", ">=", ">"} and eval_ >= cval - max(1e-9, abs(cval) * 1e-9)
+    if c_op == ">":
+        if e_op == "=":
+            return eval_ > cval + max(1e-9, abs(cval) * 1e-9)
+        if e_op == ">":
+            return eval_ >= cval - max(1e-9, abs(cval) * 1e-9)
+        if e_op == ">=":
+            return eval_ > cval + max(1e-9, abs(cval) * 1e-9)
+        return False
+    if c_op == "<=":
+        return e_op in {"=", "<=", "<"} and eval_ <= cval + max(1e-9, abs(cval) * 1e-9)
+    if c_op == "<":
+        if e_op == "=":
+            return eval_ < cval - max(1e-9, abs(cval) * 1e-9)
+        if e_op == "<":
+            return eval_ <= cval + max(1e-9, abs(cval) * 1e-9)
+        if e_op == "<=":
+            return eval_ < cval - max(1e-9, abs(cval) * 1e-9)
+        return False
+    return False
+
+
+def match_claim_to_evidence(claim: dict[str, Any], evidence_claims: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """Match by metric first; missing metric evidence is unknown (never silently skipped as supported)."""
+    metric = str(claim.get("metric") or "")
+    if metric:
+        pool = [ev for ev in evidence_claims if str(ev.get("metric") or "") == metric]
+    else:
+        pool = list(evidence_claims)
+    if not pool:
+        return "missing_metric", []
+    same_family = [ev for ev in pool if _same_unit_compatible(claim, ev)]
+    if not same_family:
+        return "unit_mismatch", pool
+    if any(claim_supported_by_evidence(claim, ev) for ev in same_family):
+        return "supported", same_family
+    return "unsupported", same_family
+
+
+def _format_claim(claim: dict[str, Any]) -> str:
+    label = str(claim.get("metric_label") or "")
+    raw = str(claim.get("display") or claim.get("raw") or "")
+    return f"{label} {raw}".strip() if label else raw
+
+
+def assess_text_claims(response_text: Any, evidence_texts: list[Any]) -> dict[str, Any]:
+    """Compare all numeric claims in response against provided evidence texts; returns plain Chinese feedback."""
+    claims = extract_quantity_claims(response_text)
+    if not claims:
+        return {"ok": True, "code": "none", "reason": "", "user_message": "", "claim": None, "evidence": []}
+    evidence_claims = [ev for text in evidence_texts for ev in extract_quantity_claims(text)]
+    for claim in claims:
+        status, matched = match_claim_to_evidence(claim, evidence_claims)
+        if status == "supported":
+            continue
+        claim_disp = _format_claim(claim)
+        metric_label = str(claim.get("metric_label") or claim.get("metric") or "")
+        ev_disp = "、".join(list(dict.fromkeys(_format_claim(ev) for ev in matched))[:4])
+        if status == "missing_metric":
+            if metric_label:
+                user_message = (
+                    f"你填写的应答数值（{claim_disp}）在命中的原厂资料页证据中没有找到同一指标“{metric_label}”的数值依据，"
+                    "不能标为已举证；请补充该指标对应的原厂证明页后重新生成。"
+                )
+                reason = f"应答数值 {claim_disp} 缺少同一指标（{metric_label}）的原厂证据支持"
+            else:
+                user_message = (
+                    f"你填写的应答数值（{claim_disp}）在所引原厂资料页证据中没有找到可对应的指标数值依据，"
+                    "不能标为已举证；请补充包含该指标数值的原厂证明页后重新生成。"
+                )
+                reason = f"应答数值 {claim_disp} 在命中证据中缺少对应指标数值"
+        elif status == "unit_mismatch":
+            user_message = (
+                f"你填写的应答数值（{claim_disp}）与所引原厂资料页证据（{ev_disp or '无同量纲数值'}）的计量单位或指标量纲不一致，"
+                "不能作为满足依据，本次暂不作已举证；请按原厂资料原文核对数值与单位换算后重新生成。"
+            )
+            reason = f"应答数值 {claim_disp} 与证据数值 {ev_disp} 单位或量纲不一致"
+        else:
+            user_message = (
+                f"你填写的应答数值（{claim_disp}）与所引原厂资料页证据中的数值（{ev_disp}）不一致，"
+                "或证据只给出了区间、上限或下限而不足以证明你填写的精确值，不能作为满足依据，本次暂不作已举证；"
+                "请按原厂资料原文修正应答，或补充能直接证明该数值的原厂证明后重新生成。"
+            )
+            reason = f"应答数值 {claim_disp} 与证据数值 {ev_disp} 冲突或证据不足以证明该数值"
+        return {
+            "ok": False, "code": status, "reason": reason, "user_message": user_message,
+            "claim": claim, "evidence": matched,
+        }
+    return {"ok": True, "code": "supported", "reason": "", "user_message": "", "claim": None, "evidence": []}
+
+
+# Unified model candidate extraction (was duplicated in proof_book and import_edited)
+_BARE_MODEL_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]{2,6}[-_]?\d{3,}[A-Za-z0-9]*)(?![A-Za-z0-9_])")
+_LABEL_MODEL_RE = re.compile(r"(?:产品型号|设备型号|规格型号|型号|model)\s*[:：为]?\s*([A-Za-z0-9][A-Za-z0-9._\-]{1,30})", re.I)
+_STD_PREFIXES = frozenset({"gb", "gbt", "iso", "iec", "ieee", "itu", "rfc", "ansi"})
+
+
+def normalize_model_code(text: Any) -> str:
+    return re.sub(r"[\s\-_()（）]+", "", str(text or "")).casefold()
+
+
+def extract_model_pairs(text: Any) -> list[tuple[str, str]]:
+    raw = str(text or "")
+    raw_tokens = [m.group(1) for m in _LABEL_MODEL_RE.finditer(raw)]
+    raw_tokens += [m.group(1) for m in _BARE_MODEL_RE.finditer(raw)]
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        letters = re.match(r"[A-Za-z]+", tok)
+        if letters and letters.group(0).casefold() in _STD_PREFIXES:
+            continue
+        code = normalize_model_code(tok)
+        if code and code not in seen:
+            seen.add(code)
+            out.append((tok, code))
+    return out
+
+
+def extract_model_codes(text: Any) -> set[str]:
+    return {code for _disp, code in extract_model_pairs(text)}
 
 
 def normalize_quantity(text: Any, unit: str | None = None) -> NormalizedQuantity:
     raw = str(text or "").strip()
-    match = _NUM_RE.search(raw)
-    if not match:
-        raise ValueError("NO_QUANTITY")
-    number = float(match.group(1))
-    token = (unit or match.group(2) or "").strip().lower().replace(" ", "")
     if raw == "7×24" or raw.lower() in {"7x24", "7*24"}:
         return NormalizedQuantity(24.0, "7×24", "availability", raw)
     if raw == "5×8" or raw.lower() in {"5x8", "5*8"}:
         return NormalizedQuantity(8.0, "5×8", "availability", raw)
-    if token in _BITRATE:
-        if token in {"mb/s", "m/s"}:
-            return NormalizedQuantity(number * 8.0, "Mbps", "bitrate", raw)
-        if token in {"gb/s"}:
-            return NormalizedQuantity(number * 8.0 * 1000.0, "Mbps", "bitrate", raw)
-        return NormalizedQuantity(number * _BITRATE[token], "Mbps", "bitrate", raw)
-    if token in _STORAGE:
-        family = "binary_storage" if "ib" in token else "decimal_storage"
-        return NormalizedQuantity(number * _STORAGE[token], "bytes", family, raw)
-    if token in _FLOPS:
-        return NormalizedQuantity(number * _FLOPS[token], "GFLOPS", "flops", raw)
-    if token in _PPS:
-        return NormalizedQuantity(number * _PPS[token], "pps", "pps", raw)
-    if token in _DURATION:
-        return NormalizedQuantity(number * _DURATION[token], "hours", "duration", raw)
-    if token in _POWER:
-        return NormalizedQuantity(number * _POWER[token], "W", "power", raw)
-    if token in _LENGTH:
-        return NormalizedQuantity(number * _LENGTH[token], "mm", "length", raw)
-    if token in _WEIGHT:
-        return NormalizedQuantity(number * _WEIGHT[token], "kg", "weight", raw)
-    if token == "%":
-        return NormalizedQuantity(number, "%", "percent", raw)
-    if token in {"万", "万元"}:
-        return NormalizedQuantity(number * 10000.0, "currency", "currency", raw)
-    if token == "亿":
-        return NormalizedQuantity(number * 100000000.0, "currency", "currency", raw)
-    if token in _PLAIN or token == "":
-        return NormalizedQuantity(number, _PLAIN.get(token, token or ""), "plain", raw)
-    return NormalizedQuantity(number, token, "plain", raw)
+    if unit is not None and str(unit).strip():
+        match = re.search(r"[-+]?\d+(?:\.\d+)?", raw)
+        if not match:
+            raise ValueError("NO_QUANTITY")
+        number = float(match.group(0).replace("+", ""))
+        resolved = _resolve_unit(str(unit).strip())
+        if resolved is None:
+            token = str(unit).strip()
+            return NormalizedQuantity(number, _PLAIN.get(token.casefold(), token), "plain", raw)
+        family, factor, canonical_unit = resolved
+        return NormalizedQuantity(number * factor, canonical_unit, family, raw)
+    claims = extract_quantity_claims(raw)
+    if claims:
+        first = claims[0]
+        return NormalizedQuantity(float(first["value"]), str(first["unit"]), str(first["family"]), raw)
+    match = re.search(r"[-+]?\d+(?:\.\d+)?", raw)
+    if not match:
+        raise ValueError("NO_QUANTITY")
+    return NormalizedQuantity(float(match.group(0).replace("+", "")), "", "plain", raw)
 
 
 def _extract_constraint(text: Any) -> tuple[str, Any]:
@@ -144,9 +470,9 @@ def _extract_constraint(text: Any) -> tuple[str, Any]:
         parts = re.findall(r"-?\d+(?:\.\d+)?", raw)
         if len(parts) >= 2:
             return "range", (float(parts[0]), float(parts[1]))
-    if any(tok in raw for tok in ("不少于", "不低于", "不小于", "至少", "≥", ">=")):
+    if any(tok in raw for tok in ("不少于", "不低于", "不小于", "至少", "≥", ">=", "大于等于")):
         return ">=", raw
-    if any(tok in raw for tok in ("不超过", "不高于", "不大于", "至多", "≤", "<=")):
+    if any(tok in raw for tok in ("不超过", "不高于", "不大于", "至多", "≤", "<=", "小于等于")):
         return "<=", raw
     if any(tok in raw for tok in ("大于", "超过", "高于", ">")) and "不小于" not in raw:
         return ">", raw
@@ -165,46 +491,40 @@ def compare_metric(required: Any, actual: Any) -> dict[str, Any]:
             norm_actual = normalize_quantity(actual)
             ok = lo <= norm_actual.value <= hi
             return _Result(
-                satisfied=ok,
-                comparator="range",
-                required_value=lo,
-                actual_value=norm_actual.value,
-                unit=norm_actual.unit,
-                family=norm_actual.family,
-                code=None if ok else "CALIBRATION_MATH_FAIL",
+                satisfied=ok, comparator="range", required_value=lo, actual_value=norm_actual.value,
+                unit=norm_actual.unit, family=norm_actual.family, code=None if ok else "CALIBRATION_MATH_FAIL",
             )
-        req = normalize_quantity(req_clean)
-        act = normalize_quantity(actual)
-        if req.family != act.family:
+        req_claims = extract_quantity_claims(str(req_clean))
+        act_claims = extract_quantity_claims(str(actual))
+        if req_claims and act_claims:
+            req_claim = dict(req_claims[0])
+            req_claim["op"] = {"==": "=", ">=": ">=", ">": ">", "<=": "<=", "<": "<"}.get(op, op)
+            act_claim = act_claims[0]
+            same_family = _same_unit_compatible(req_claim, act_claim)
+            ok = same_family and claim_supported_by_evidence(req_claim, act_claim)
             return _Result(
-                satisfied=False,
-                comparator=op,
-                required_value=req.value,
-                actual_value=act.value,
-                unit=req.unit,
-                family=req.family,
-                code="CALIBRATION_UNIT_MISMATCH",
+                satisfied=bool(ok), comparator=str(req_claim["op"]),
+                required_value=float(req_claim["value"]), actual_value=float(act_claim["value"]),
+                unit=str(req_claim["unit"]), family=str(req_claim["family"]),
+                code=None if ok else ("CALIBRATION_UNIT_MISMATCH" if not same_family else "CALIBRATION_MATH_FAIL"),
+            )
+        req = normalize_quantity(str(req_clean))
+        act = normalize_quantity(str(actual))
+        if req.family != act.family or (req.family == "plain" and req.unit != act.unit):
+            return _Result(
+                satisfied=False, comparator=op, required_value=req.value, actual_value=act.value,
+                unit=req.unit, family=req.family, code="CALIBRATION_UNIT_MISMATCH",
             )
         a, b = act.value, req.value
-        ok = {">=": a >= b, "<=": a <= b, ">": a > b, "<": a < b, "==": abs(a - b) <= max(1e-9, abs(b) * 1e-9)}[op]
+        ok = {">=": a >= b, "<=": a <= b, ">": a > b, "<": a < b, "==": abs(a - b) <= max(1e-9, abs(b) * 1e-9)}.get(op, False)
         return _Result(
-            satisfied=bool(ok),
-            comparator=op,
-            required_value=b,
-            actual_value=a,
-            unit=req.unit,
-            family=req.family,
-            code=None if ok else "CALIBRATION_MATH_FAIL",
+            satisfied=bool(ok), comparator=op, required_value=b, actual_value=a,
+            unit=req.unit, family=req.family, code=None if ok else "CALIBRATION_MATH_FAIL",
         )
     except ValueError:
         return _Result(
-            satisfied=False,
-            comparator="unknown",
-            required_value=None,
-            actual_value=None,
-            unit="",
-            family="",
-            code="CALIBRATION_UNIT_MISMATCH",
+            satisfied=False, comparator="unknown", required_value=None, actual_value=None,
+            unit="", family="", code="CALIBRATION_UNIT_MISMATCH",
         )
 
 

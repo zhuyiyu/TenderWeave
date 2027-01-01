@@ -569,7 +569,25 @@ def _source_coverage(
                 unread.setdefault(bid, "宿主明示未读")
     dispatched = set(block_meta)
     extracted_ids, skipped_ids, unread_ids = set(extracted), set(skipped), set(unread)
-    overlap = sorted((extracted_ids & skipped_ids) | (extracted_ids & unread_ids) | (skipped_ids & unread_ids))
+    # A source block may hold several independently dispatched units (e.g. table rows):
+    # conflict is only when the SAME unit is claimed both extracted and skipped/unread.
+    extracted_units: set[tuple[str, str]] = set()
+    skipped_units: set[tuple[str, str]] = set()
+    unread_units: set[tuple[str, str]] = set()
+    for p in m["parts"]:
+        part = str(p.get("part") or "")
+        r = recs.get(part) or {}
+        for it in (r.get("items") or []):
+            if isinstance(it, dict):
+                for uid in (it.get("unit_ids") or []):
+                    extracted_units.add((part, str(uid)))
+        for sk in (r.get("skipped") or []):
+            if isinstance(sk, dict):
+                skipped_units.add((part, str(sk.get("unit_id") or "")))
+        for uid in (r.get("unread") or []):
+            unread_units.add((part, str(uid)))
+    overlap_pairs = (extracted_units & (skipped_units | unread_units)) | (skipped_units & unread_units)
+    overlap = sorted({bid for part, uid in overlap_pairs for bid in unit_blocks.get((part, uid), [])})
     uncovered = sorted(dispatched - (extracted_ids | skipped_ids | unread_ids))
     must_missing = sorted({bid for bid, meta in block_meta.items() if meta.get("must_extract") and bid not in extracted_ids})
     folded_map = {str(f.get("source_block_id")): f for f in folded_blocks if f.get("source_block_id")}

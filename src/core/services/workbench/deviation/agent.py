@@ -11,7 +11,11 @@ from core.errors import InvalidInputError
 from core.models import ActorContext
 from core.services.workbench.agent_work import WorkDomain, _dump, register_work_domain
 from core.services.workbench.deviation import confirmation as cfm
-from core.services.workbench.deviation.calibration import compare_metric
+from core.services.workbench.deviation.calibration import (
+    claim_supported_by_evidence,
+    extract_quantity_claims,
+    match_claim_to_evidence,
+)
 from core.services.workbench.deviation.risk import _clean_draft_response
 from core.services.workbench.p2p_export import P2PConflictError, export_chapter_p2p, inspect_p2p_layout, plan_p2p_answers
 from core.services.workbench.repository import WorkbenchRepository, digest, json_load
@@ -161,20 +165,52 @@ def _rows_packet(domain: WorkDomain, run_id: str, scope: Any, part_id: str, base
     return _pkt_wrap(core, tpl, ins)
 
 def _rows_cross_check(src: dict[str, Any], resp: str, evs: list[dict[str, Any]], flag: str) -> list[str]:
-    req_q, resp_q = (_qitems(src['text']), _qitems(resp))
-    ev_q = _qitems(' '.join(f'{e['quote']} {e['actual']} {e['model']}' for e in evs))
-    msgs = []
-    for rq in req_q:
-        ecs, rcands = ([ec for ec in ev_q if ec['fam'] == rq['fam'] and (not rq['metric'] or not ec['metric'] or ec['metric'] == rq['metric'])], [rc for rc in resp_q if rc['fam'] == rq['fam'] and (not rc['metric'] or not rq['metric'] or rc['metric'] == rq['metric'])])
-        if ecs and (not any(compare_metric(f'{rq['op']} {rq['raw']}', ec['raw']).get('satisfied') for ec in ecs)):
-            msgs.append(f'引用证据数值 {ecs[0]['raw']} 不满足要求 {rq['op']} {rq['raw']}')
-        if rcands and (not any(compare_metric(f'{rq['op']} {rq['raw']}', rc['raw']).get('satisfied') for rc in rcands)):
-            msgs.append(f'应答数值与要求 {rq['op']} {rq['raw']} 不符')
-    if flag in {'none', 'positive'} and evs:
-        unsup = [rc['raw'] for rc in resp_q if not any(ec['fam'] == rc['fam'] and abs(ec['v'] - rc['v']) <= max(1e-06, abs(rc['v']) * 1e-06) for ec in ev_q)]
-        _need(bool(unsup), '应答中的数值未在引用证据数值中出现（不得编造实配数字）', field='response', details={'unsupported_values': unsup[:5]})
-    req_m, resp_m = (_models(src['text']), _models(resp))
-    ev_m = set().union(*[_models(f'{e['quote']} {e['model']} {e['actual']}') for e in evs]) if evs else set()
+    req_claims = extract_quantity_claims(str(src.get("text") or ""))
+    resp_claims = extract_quantity_claims(str(resp or ""))
+    ev_text = " ".join(
+        f"{e.get('quote') or ''} {e.get('actual') or ''} {e.get('model') or ''}" for e in evs
+    )
+    ev_claims = extract_quantity_claims(ev_text)
+    msgs: list[str] = []
+
+    def _label(claim: dict[str, Any]) -> str:
+        metric = str(claim.get("metric_label") or "")
+        raw = str(claim.get("display") or claim.get("raw") or "")
+        return f"{metric} {raw}".strip() if metric else raw
+
+    def _same_metric(req: dict[str, Any], act: dict[str, Any]) -> bool:
+        return not req.get("metric") or act.get("metric") == req.get("metric")
+
+    for rq in req_claims:
+        candidates = [ec for ec in ev_claims if _same_metric(rq, ec)]
+        if rq.get("metric") and not candidates:
+            if ev_claims:
+                msgs.append(f"引用证据缺少与要求相同指标（{rq.get('metric_label') or rq['metric']}）的数值依据")
+            continue
+        if candidates and not any(claim_supported_by_evidence(rq, ec) for ec in candidates):
+            ev_disp = "、".join(list(dict.fromkeys(_label(ec) for ec in candidates))[:3])
+            msgs.append(f"引用证据数值 {ev_disp} 不满足要求 {_label(rq)}")
+        rcands = [rc for rc in resp_claims if _same_metric(rq, rc) and rc.get("family") == rq.get("family")]
+        if rq.get("metric") and not rcands:
+            if resp_claims:
+                msgs.append(f"应答缺少与要求相同指标（{rq.get('metric_label') or rq['metric']}）的数值")
+            continue
+        if rcands and not any(claim_supported_by_evidence(rq, rc) for rc in rcands):
+            msgs.append(f"应答数值 {_label(rcands[0])} 与要求 {_label(rq)} 不符")
+    if flag in {"none", "positive"} and evs:
+        for rc in resp_claims:
+            status, matched = match_claim_to_evidence(rc, ev_claims)
+            if status == "supported":
+                continue
+            if status == "missing_metric":
+                msgs.append(f"应答数值 {_label(rc)} 缺少同指标原厂证据支持")
+            elif status == "unit_mismatch":
+                msgs.append(f"应答数值 {_label(rc)} 与引用证据的量纲或单位不一致")
+            else:
+                ev_disp = "、".join(list(dict.fromkeys(_label(ev) for ev in matched))[:3])
+                msgs.append(f"应答数值 {_label(rc)} 与引用证据数值 {ev_disp} 不一致或证据不足以证明该数值")
+    req_m, resp_m = (_models(str(src.get('text') or src.get('quote') or '')), _models(resp))
+    ev_m = set().union(*[_models(f"{e.get('quote') or ''} {e.get('model') or ''} {e.get('actual') or ''}") for e in evs]) if evs else set()
     mm_req, mm_ev = (bool(resp_m and req_m and not any(a.strip().casefold() == b.strip().casefold() for a in resp_m for b in req_m)), bool(resp_m and ev_m and not any(a.strip().casefold() == b.strip().casefold() for a in resp_m for b in ev_m)))
     _need(flag in {'none', 'positive'} and (mm_req or mm_ev), '声称无偏离/正偏离时应答型号与条款或证据型号不一致', field='response', details={'conflicts': msgs})
     extra = ([f'应答型号 {sorted(resp_m)} 与条款 {sorted(req_m)} 不一致'] if mm_req else []) + (['应答型号与证据不一致'] if mm_ev else [])
