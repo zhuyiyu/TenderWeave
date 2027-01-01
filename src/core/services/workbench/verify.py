@@ -1344,6 +1344,7 @@ class WorkbenchVerifyService:
             with self.repo.open_readonly(scope, actor) as (_paths, conn, _repo):
                 return _load_active_deviation_template(conn, scope, domain, applicable_domains)
 
+        anomaly_start = len(anomalies)
         bound: dict[str, Any] = dict(
             main_sheet=None,
             main_header_row=None,
@@ -1357,7 +1358,10 @@ class WorkbenchVerifyService:
             workbook = load_workbook(target, data_only=False, read_only=False)
         except Exception as exc:
             anomalies.append(
-                anomaly("OFFICE_SCHEMA_ERROR", target_id=str(target), evidence=f"Excel 回读失败：{type(exc).__name__}")
+                anomaly(
+                    "OFFICE_SCHEMA_ERROR", target_id=str(target), evidence=f"Excel 回读失败：{type(exc).__name__}",
+                    user_message="偏离表文件读取失败或已损坏，本次无法核验表格内容；请重新导出标准的 Excel（.xlsx）文件后再上传核验。",
+                )
             )
             return bound
         try:
@@ -1373,15 +1377,22 @@ class WorkbenchVerifyService:
                 if domain == "all":
                     recognized_mains = list(bound["main_sheets"])
                     titles = [str(item.get("sheet") or "") for item in recognized_mains]
-                    explicit_dual = len(recognized_mains) >= 2 or any(
-                        "技术偏离表" in title or "商务偏离表" in title for title in titles
-                    )
                     expected = [d for d in (applicable_domains or []) if d in {"technical", "commercial"}]
+                    # 按表种（确认 table_kind 与主表 domain）而非“技术偏离表/商务偏离表”完整子串判定双表缺页。
+                    confirmed_kind = ""
+                    try:
+                        from core.services.workbench.deviation.confirmation import get_deviation_confirmation
+                        confirmed_kind = str(get_deviation_confirmation(self.repo, scope, actor).get("table_kind") or "")
+                    except Exception:
+                        confirmed_kind = ""
+                    single_table_confirmed = confirmed_kind in {"unified", "technical", "commercial"}
+                    explicit_dual = len(recognized_mains) >= 2 or (len(expected) >= 2 and not single_table_confirmed)
                     if explicit_dual and len(expected) >= 2:
-                        have = {str(item.get("domain") or "") for item in recognized_mains}
+                        have = {str(item.get("domain") or "") for item in recognized_mains if item.get("domain")}
                         missing_domains = [d for d in expected if d not in have]
                         if missing_domains:
                             labels = {"technical": "技术", "commercial": "商务"}
+                            miss_label = "、".join(labels[d] for d in missing_domains)
                             anomalies.append(
                                 anomaly(
                                     "DEVIATION_FILE_MAIN_SHEET_MISSING",
@@ -1389,8 +1400,12 @@ class WorkbenchVerifyService:
                                     auto_fixable=False,
                                     target_id=str(target),
                                     evidence=(
-                                        f"双域偏离表缺少{'、'.join(labels[d] for d in missing_domains)}偏离主表"
+                                        f"双域偏离表缺少{miss_label}偏离主表"
                                         f"（现有主表：{'、'.join(titles) or '无'}）；删除任一主表均拒绝通过"
+                                    ),
+                                    user_message=(
+                                        f"当前确认了技术、商务两类偏离内容，但文件中缺少{miss_label}偏离主表，"
+                                        "无法核对全部条款是否都已应答；请补齐对应工作表，或从系统重新导出完整偏离表后再核验。"
                                     ),
                                 )
                             )
@@ -1402,6 +1417,12 @@ class WorkbenchVerifyService:
                                 }
                             )
                 self._run_bound_deviation_file_checks(workbook, bound, markers, anomalies, actions, domain=domain)
+            for item in anomalies[anomaly_start:]:
+                if isinstance(item, dict):
+                    item.setdefault(
+                        "user_message",
+                        "偏离表文件结构与当前表种要求不一致，本次核验未通过；请根据提示调整工作表或表头后重新上传核验。",
+                    )
         finally:
             workbook.close()
         return bound

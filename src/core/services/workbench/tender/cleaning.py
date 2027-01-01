@@ -161,8 +161,38 @@ def _filter_toc_and_composition_clusters(units: list[Any]) -> list[Any]:
                 in_comp = False
     return [_copy(unit) for idx, unit in enumerate(units) if idx not in drop]
 
+# 明确报价义务、上限、预算/控制价与废标/无效后果：宁留勿删，优先于表头与金额特征判断。
+_PRICE_HARD_KEEP_RE = re.compile(
+    r"否决|投标无效|无效投标|无效标|废标|作废|取消投标资格|不予受理|不得负偏离|实质性要求"
+    r"|超限(?:处理|废标|拒收)|超出.{0,10}(?:无效|作废|否决|废标|拒收|不予)"
+    r"|超过.{0,10}(?:预算|最高限价|限价|控制价).{0,10}(?:无效|否决|废标|处理)"
+    r"|最高(?:投标)?限价|最高上限|控制价|预算金额|预算价|拦标价|价格上限|报价上限|单价上限"
+    r"|(?:报价|投标价|单价|总价|价格|限价)[^。；]{0,12}(?:不得高于|不得超过|不得超出|不超过|不高于)"
+    r"|(?:不得高于|不得超过|不得超出|不超过|不高于)(?:人民币|预算|控制价|最高限价|最高投标限价|招标控制价|[¥￥]|\d)"
+)
+_PRICE_FORMAT_ONLY_RE = re.compile(
+    r"(?:报价|投标报价|分项报价)(?:表|文件|清单)?.{0,12}(?:按.{0,10}格式填写|格式要求|填写格式|格式编制)"
+    r"|金额(?:保留|精确到|四舍五入).{0,8}小数"
+)
+
+
+def _price_review_user_message(text: str) -> str | None:
+    """已保留的限价条款若带表头样式或具体金额，给出软提醒（不阻断、不过滤）。"""
+    raw = str(text or "").strip()
+    if not _PRICE_HARD_KEEP_RE.search(raw):
+        return None
+    if ("|" in raw and re.search(r"序号|名称|单价", raw)) or re.search(r"\d+(?:\.\d+)?\s*(?:万元|元)", raw):
+        return "该条含有报价上限或超限价处理要求，系统已保留没有删除；请核对它是否属于实质性废标条款，并在报价时确认满足该上限要求。"
+    return None
+
+
 def _is_noise_table_row(text: str, cells: Sequence[str] | None, section_path: str = "") -> bool:
     raw = str(text or "").strip()
+    if _PRICE_HARD_KEEP_RE.search(raw):
+        return False
+    compact = re.sub(r"\s+", "", raw)
+    if _PRICE_FORMAT_ONLY_RE.search(compact):
+        return True
     values = [str(cell or "").strip() for cell in (cells or []) if str(cell or "").strip()]
     if len(values) < 3:
         values = [part.strip() for part in re.split(r"\s*\|\s*|\t+", raw) if part.strip()]
@@ -170,14 +200,14 @@ def _is_noise_table_row(text: str, cells: Sequence[str] | None, section_path: st
         cleaned = [re.sub(r"[★▲#＃\s:：]", "", cell) for cell in values]
         header_words = ("序号", "项目名称", "产品名称", "设备名称", "规格型号", "技术参数", "技术要求",
                         "需求描述", "数量", "单位", "质保期", "交货期", "单价", "合价", "最高限价",
-                        "备注", "偏离情况", "投标响应", "条目号", "招标文件条目号", "招标规格", "投标规格")
+                        "含税金额", "金额", "税率", "备注", "偏离情况", "投标响应", "条目号", "招标文件条目号", "招标规格", "投标规格")
         hits = sum(1 for cell in cleaned if cell and any(word in cell for word in header_words))
         ratio = hits / max(1, len(cleaned))
         has_value = bool(re.search(r"\d+(?:\.\d+)?\s*(?:TB|GB|MB|Gbps|Mbps|Tbps|ms|μs|核|路|口|端口|台|套|年|个月|天|小时|分钟|%|U|W)", raw))
         has_verb = bool(re.search(r"须|应|不得|支持|具备|提供|满足|实现|采用|负责|检测|通过", raw))
         if ratio >= 0.75 and not has_value and not has_verb:
             return True
-    if re.search(r"否决|投标无效|无效投标|废标|作废|取消投标资格|不得负偏离|实质性要求|超过最高限价|高于最高限价|超最高限价|超过预算|高于预算", raw):
+    if re.search(r"超过最高限价|高于最高限价|超最高限价|超过预算|高于预算", raw):
         return False
     price_context = any(token in str(section_path or "") for token in ("预算", "限价", "报价", "分项报价", "价格"))
     return bool((price_context or re.search(r"最高限价|预算金额|分项报价|合价|单价", raw))

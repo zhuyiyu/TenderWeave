@@ -18,8 +18,8 @@ from core.services.workbench.common import (
     LEVELS,
 )
 from core.services.workbench.repository import json_dump, json_load, new_id
-from .chapter_map import _domain_for_requirement, _hidden_commercial, _page_number
-from .cleaning import _detect_separated_tech_spec, _is_noise_table_row
+from .chapter_map import _domain_for_requirement, _domain_review_user_message, _hidden_commercial, _page_number
+from .cleaning import _detect_separated_tech_spec, _is_noise_table_row, _price_review_user_message
 from .normalize import _detect_bid_conflict, _page_for_quote, _timeline_payload
 from .schemas import (
     MATERIAL_KIND_ENUM,
@@ -73,9 +73,12 @@ class _TenderPublishMixin(_TenderBase):
             ai_owner = _canonical_owner(owner_raw)
             if ai_owner is None:
                 raise InvalidInputError(
-                    f"第 {count} 条条款字段 owner 取值不合法：{owner_raw!r}（允许：{'/'.join(OWNER_ALLOWED)}，business/商务 自动映射 commercial_team）",
+                    f"第 {count} 条“{text_title or source_quote_text[:20]}”的责任方“{owner_raw}”无法识别，为避免派错负责人本条未发布；请改为投标人、原厂、共同或商务团队后重新提交。",
                     field="owner",
-                    details={"index": count, "item": text_title or source_quote_text[:40], "field": "owner", "value": owner_raw, "allowed": list(OWNER_ALLOWED)},
+                    details={
+                        "index": count, "item": text_title or source_quote_text[:40], "field": "owner", "value": owner_raw, "allowed": list(OWNER_ALLOWED),
+                        "user_message": f"第 {count} 条“{text_title or source_quote_text[:20]}”的责任方写法无法识别，本条未发布以避免派错负责人；请改为投标人、原厂、共同或商务团队后重试。",
+                    },
                 )
             ai_hidden = bool(_hidden_commercial(source_quote_text))
             if ai_hidden:
@@ -156,7 +159,7 @@ class _TenderPublishMixin(_TenderBase):
                         "page": physical_page,
                         "method": "l1_text",
                         "rects": rects,
-                        "source_quote": source_quote_text[:500],
+                        "source_quote": source_quote_text,
                         "hint": hint,
                     }
                 ]
@@ -257,7 +260,7 @@ class _TenderPublishMixin(_TenderBase):
                         "page": None,
                         "method": "unlocated",
                         "rects": [],
-                        "source_quote": _naturalize_pipe_text(source_quote_text[:500]),
+                        "source_quote": _naturalize_pipe_text(source_quote_text),
                         "hint": hint,
                     }
                 ],
@@ -273,6 +276,15 @@ class _TenderPublishMixin(_TenderBase):
                 "anchor_locator": display_anchor_locator,
                 "evidence_spans": list(ai.evidence_spans),
             }
+            review_warnings: list[dict[str, Any]] = []
+            price_msg = _price_review_user_message(source_quote_text)
+            if price_msg:
+                review_warnings.append({"code": "PRICE_LIMIT_REVIEW", "severity": "warning", "user_message": price_msg})
+            domain_msg = _domain_review_user_message(ai, matched_unit, requirement_domain)
+            if domain_msg:
+                review_warnings.append({"code": "DOMAIN_SECTION_HINT_CONFLICT", "severity": "warning", "user_message": domain_msg})
+            if review_warnings:
+                body["review_warnings"] = review_warnings
             prepared_requirements.append(
                 {
                     "source_order": count,
@@ -295,6 +307,7 @@ class _TenderPublishMixin(_TenderBase):
                     "ai_owner": ai_owner,
                     "is_companion": item_is_companion,
                     "domain_needs_review": 0 if (has_sent_provenance or matched_unit is not None) else 1,
+                    "warnings": review_warnings,
                 }
             )
         return prepared_requirements, locator_seconds
@@ -728,7 +741,7 @@ class _TenderPublishMixin(_TenderBase):
         ).fetchone()
         current_key = str(src_key_row["source_key"] or "") if src_key_row is not None else ""
         rows = conn.execute(
-            "SELECT r.req_id,r.revision,r.source_quote,r.source_doc_id,r.source_version,"
+            "SELECT r.req_id,r.revision,r.source_quote,r.source_doc_id,r.source_version,r.product_group,"
             "COALESCE(s.source_key,'') AS source_key "
             "FROM v11_requirements r LEFT JOIN sources s ON s.project_id=r.project_id "
             "AND s.lot_id=r.lot_id AND s.source_doc_id=r.source_doc_id AND s.version=r.source_version "
@@ -743,8 +756,23 @@ class _TenderPublishMixin(_TenderBase):
         ]
         same_ids = {str(r["req_id"]) for r in same}
         other = [r for r in rows if str(r["req_id"]) not in same_ids]
-        other_quotes = {compact(str(r["source_quote"] or "")): str(r["req_id"]) for r in other}
-        same_by_quote = {compact(str(r["source_quote"] or "")): str(r["req_id"]) for r in same}
+
+        def group_key(obj: Any) -> str:
+            val = obj.get("product_group") or obj.get("system_context") if isinstance(obj, Mapping) else (
+                obj["product_group"]
+            )
+            return compact(str(val or ""))
+
+        def skip_other(q: str, g: str) -> bool:
+            groups = other_groups.get(q)
+            return groups is not None and (not g or g in groups or "" in groups)
+
+        other_groups: dict[str, set[str]] = {}
+        for r in other:
+            other_groups.setdefault(compact(str(r["source_quote"] or "")), set()).add(group_key(r))
+        same_by_quote: dict[str, list[str]] = {}
+        for r in same:
+            same_by_quote.setdefault(compact(str(r["source_quote"] or "")), []).append(str(r["req_id"]))
         all_ids = {
             str(r["req_id"])
             for r in conn.execute(
@@ -758,18 +786,23 @@ class _TenderPublishMixin(_TenderBase):
         items: list[dict[str, Any]] = []
         added: list[str] = []
         updated: list[str] = []
-        seen_quotes: set[str] = set()
+        seen_keys: set[tuple[str, str]] = set()
+        used_same_ids: set[str] = set()
         used_new_ids: set[str] = set()
         for raw in prepared_requirements:
             item = dict(raw)
             q = compact(str(item.get("source_quote_text") or ""))
-            if q in seen_quotes:
+            g = group_key(item)
+            # 去重纳入产品/系统等上下文：同句不同系统各自成条，同系统同句仍去重。
+            if (q, g) in seen_keys:
                 continue
-            seen_quotes.add(q)
-            if q in other_quotes:
+            seen_keys.add((q, g))
+            if skip_other(q, g):
                 continue
-            if q in same_by_quote:
-                item["req_id"] = same_by_quote[q]
+            existing_id = next((rid for rid in same_by_quote.get(q, []) if rid not in used_same_ids), None)
+            if existing_id is not None:
+                item["req_id"] = existing_id
+                used_same_ids.add(existing_id)
                 item["_merge_change_kind"] = "modified"
                 if item["req_id"] not in updated:
                     updated.append(item["req_id"])
@@ -791,7 +824,7 @@ class _TenderPublishMixin(_TenderBase):
         new_quotes = {
             compact(str(it.get("source_quote_text") or ""))
             for it in prepared_requirements
-            if compact(str(it.get("source_quote_text") or "")) not in other_quotes
+            if not skip_other(compact(str(it.get("source_quote_text") or "")), group_key(it))
         }
         removed = [str(r["req_id"]) for r in same if compact(str(r["source_quote"] or "")) not in new_quotes]
         kept = [str(r["req_id"]) for r in other]
@@ -1068,6 +1101,10 @@ class _TenderPublishMixin(_TenderBase):
                     "warning_kind": str(warning.get("warning_kind") or "uncovered_unit"),
                     "importance_level": str(warning.get("importance_level") or "normal"),
                     "state": "open",
+                    "user_message": str(
+                        warning.get("user_message") or warning.get("detail_message")
+                        or "该部分内容需要人工核对，暂不影响已确认条款；请查看提示位置并确认是否需要补充或调整。"
+                    ),
                 }
             )
         for anomaly in anomaly_views:

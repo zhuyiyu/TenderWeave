@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 import secrets
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,24 @@ from core.models import ActorContext, Scope
 from core.services.workbench.common import LEVELS, _naturalize_pipe_text, _requirement
 from core.services.workbench.repository import StaleRevisionError, iso, json_dump, json_load, new_id
 from .risk import _DeviationBase, _FLAG_VERDICT, _RANK, _VERDICT_FLAG, _build_rich_spans, _has_col, _level, _norm, _parse_dt, _sanitize_pipe_artifacts, _strip_response_style
+
+# 与 tender.schemas.OWNER_ALLOWED 对齐（vendor/bidder/shared/commercial_team），兼容历史 business 映射为 commercial_team。
+_DEV_OWNER_CANONICAL = {
+    "vendor": "vendor", "supplier": "vendor", "manufacturer": "vendor", "原厂": "vendor", "厂商": "vendor",
+    "bidder": "bidder", "tenderer": "bidder", "投标人": "bidder",
+    "shared": "shared", "joint": "shared", "共同": "shared",
+    "commercial_team": "commercial_team", "commercialteam": "commercial_team", "commercial": "commercial_team",
+    "business": "commercial_team", "商务": "commercial_team", "商务部": "commercial_team",
+}
+
+
+def _canonical_dev_owner(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    compact = re.sub(r"[\s_\-]+", "", text.casefold())
+    return _DEV_OWNER_CANONICAL.get(text) or _DEV_OWNER_CANONICAL.get(text.casefold()) or _DEV_OWNER_CANONICAL.get(compact)
+
 
 class _DeviationCrudMixin(_DeviationBase):
     def _latest_requirement(self, conn, scope: Scope, req_id: str | None, revision: int | None = None) -> Any:
@@ -60,10 +79,10 @@ class _DeviationCrudMixin(_DeviationBase):
         if marker is None and requirement is not None:
             quote = requirement["source_quote"] or ""
             marker = next((item for item in ("★", "▲") if item in quote), None)
-        owner = body.get("owner")
-        if owner not in {"vendor", "bidder", "business"} and requirement is not None:
-            owner = json_load(requirement["body_json"], {}).get("owner")
-        if owner not in {"vendor", "bidder", "business"}:
+        owner = _canonical_dev_owner(body.get("owner"))
+        if owner is None and requirement is not None:
+            owner = _canonical_dev_owner(json_load(requirement["body_json"], {}).get("owner"))
+        if owner is None:
             owner = "bidder"
         verdict = body.get("verdict") or history["verdict"] or "unfilled"
         readiness = body.get("readiness_color") or (
@@ -393,13 +412,20 @@ class _DeviationCrudMixin(_DeviationBase):
         level = level or "all"
         readiness = readiness or "all"
         if domain not in {"all", "technical", "commercial"}:
-            raise InvalidInputError("偏离表领域不合法", field="domain")
+            raise InvalidInputError("领域筛选条件不对，本次查询未执行；请选择技术、商务或全部后重新查询。", field="domain",
+                                    details={"user_message": "领域筛选条件不对，本次没有查询；请改选技术、商务或全部。"})
         if level not in {"all", "important", *LEVELS}:
-            raise InvalidInputError("条款档位不合法", field="level")
+            raise InvalidInputError("条款档位筛选条件不对，本次查询未执行；请重新选择档位后查询。", field="level",
+                                    details={"user_message": "条款档位筛选条件不对，本次没有查询；请重新选择档位。"})
         if readiness not in {"all", "red_pending", "black_ready", "needs_vendor_confirm"}:
-            raise InvalidInputError("就绪度不合法", field="readiness")
-        if owner and owner not in {"vendor", "bidder", "business"}:
-            raise InvalidInputError("归属不合法", field="owner")
+            raise InvalidInputError("就绪状态筛选条件不对，本次查询未执行；请重新选择状态后查询。", field="readiness",
+                                    details={"user_message": "就绪状态筛选条件不对，本次没有查询；请重新选择标红或已就绪状态。"})
+        if owner and owner not in {"vendor", "bidder", "shared", "commercial_team", "business"}:
+            raise InvalidInputError(
+                "责任方筛选值不对，本次查询没有按错误条件执行；请改选投标人、原厂、共同或商务团队后重新查询。",
+                field="owner",
+                details={"user_message": "责任方筛选值不对，本次查询未执行；请改选投标人、原厂、共同或商务团队后重新查询。"},
+            )
         search = (search or "").strip()[:200]
         if include_deleted and not self.core.access.allowed(actor, scope, "lot.mutate"):
             from core.errors import ScopeDeniedError

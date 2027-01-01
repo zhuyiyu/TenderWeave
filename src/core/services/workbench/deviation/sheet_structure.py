@@ -49,11 +49,11 @@ _ROLE_ALIASES: dict[str, str] = {
     "clause_label": "条款号 条款编号 条目号 招标文件条目号 招标条款路径 招标条款路径与标记 条目 章节 位置",
     "tender_spec": "招标要求 招标规格 招标技术要求 技术要求 技术规格 招标参数 采购要求 采购需求 招标条款 需求 指标 招标原文 要求规格 技术参数要求 招标技术规格 招标技术需求 采购规格 技术需求 要求参数 "
     + " ".join(sorted(STANDARD_TENDER_SPEC_HEADERS)),
-    "bid_spec": "我方应答 投标规格 投标应答 应答内容 应答 响应内容 技术响应 投标响应 投标参数 响应规格 原厂应答 厂商应答 我方响应 当前应答 投标响应规格 应答规格 响应参数 投标应答内容 "
+    "bid_spec": "我方应答 投标规格 投标应答 应答内容 应答 响应内容 响应情况 投标响应情况 应答情况 投标情况 响应答复 技术响应 投标响应 投标参数 响应规格 原厂应答 厂商应答 我方响应 当前应答 投标响应规格 应答规格 响应参数 投标应答内容 "
     + " ".join(sorted(STANDARD_BID_SPEC_HEADERS)),
     "bid_section_ref": "投标文件章节及条款号",
     "deviation_verdict": "偏离情况 偏离结论 是否偏离 偏离与否 响应偏离 偏离响应 响应及偏离 响应/偏离 偏离/响应 响应 偏离",
-    "deviation_note": "偏离说明 偏离原因 偏差说明 备注 差异 说明 响应/偏离说明 备注说明",
+    "deviation_note": "偏离说明 偏离原因 偏差说明 备注 备注信息 备注及说明 补充说明 偏离备注 差异 说明 响应/偏离说明 备注说明",
     "evidence_ref": "页码 佐证 证据 证明 依据 材料",
     "group_title": "分组 设备名称 产品名称 货物名称 品目 子系统 分项名称",
 }
@@ -100,8 +100,18 @@ def _action(actor: str, command: str, reason: str) -> dict[str, Any]:
     return {"actor": actor, "command": command, "reason": reason}
 
 
+def header_role_for(value: Any) -> str | None:
+    """Shared normalized header-to-role mapping for structure recognition and edited-file import."""
+    return _HEADER_ALIASES.get(normalize_header_text(value))
+
+
 def _blocking(evidence: str, target_id: str | None = None) -> dict[str, Any]:
-    item: dict[str, Any] = {"code": _ANOMALY_CODE, "severity": "blocking", "auto_fixable": False}
+    item: dict[str, Any] = {
+        "code": _ANOMALY_CODE,
+        "severity": "blocking",
+        "auto_fixable": False,
+        "user_message": "偏离表的工作表结构或表头不符合当前确认的表种要求，本次核验未通过；请按提示调整表头、补齐数据行或主表后重新上传核验。",
+    }
     item.update(target_id=target_id, evidence=evidence)
     return item
 
@@ -374,7 +384,24 @@ def recognize_main_sheet(workbook: Any, *, template: Any = None, template_loader
             )
             return _fail(missing_msg, _ACT_MISSING, str(main_missing["sheet"]), evidence_sheets)
         primary = next((item for item in mains if item.get("domain") == "technical"), mains[0])
-        return _result(True, primary, evidence_sheets, [], [], mains=mains)
+        warnings: list[dict[str, Any]] = []
+        std_headers = {"序号", "招标要求", "我方应答", "投标响应", "招标规格", "投标规格", "偏离情况", "偏离说明"}
+        for m in mains:
+            nonstd = [
+                norm for norm in m.get("row_norms") or []
+                if _HEADER_ALIASES.get(norm) in {"tender_spec", "bid_spec", "deviation_note"} and norm not in std_headers
+            ]
+            custom_name = m["sheet"] not in {"技术偏离表", "商务偏离表", "偏离表", "偏离表（工作稿）"}
+            if nonstd or custom_name:
+                warnings.append({
+                    "code": "DEVIATION_HEADER_ALIAS_MAPPED",
+                    "severity": "warning",
+                    "sheet": m["sheet"],
+                    "user_message": f"已按表头别名自动映射，请核对列对应关系（工作表「{m['sheet']}」已按内容识别表种与列）；若发现串列请改用标准表头。",
+                })
+        result = _result(True, primary, evidence_sheets, [], [], mains=mains)
+        result["warnings"] = warnings
+        return result
     if blocked:
         blocked_anomalies = [
             _blocking(f"工作表「{item['sheet']}」表头无效：{item['reason']}", str(item["sheet"])) for item in blocked

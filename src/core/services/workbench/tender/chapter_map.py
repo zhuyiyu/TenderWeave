@@ -146,41 +146,60 @@ def _build_chapter_map(units: list[Any], *, procurement_word: bool = False) -> l
                     setattr(dst_unit, attr, getattr(src_unit, attr))
     return entries
 
+_TECH_ATTACHMENT_HINT_RE = re.compile(r"技术附件|技术规格附件|技术参数附件|技术指标附件|技术需求附件")
+
+
 def _domain_for_requirement(ai: Any, unit: Any = None) -> str:
+    """章节/附件名只作弱提示：明确商务义务与已确认域不被附件名或 7×24 强行改写，明确技术规格仍归技术域。"""
     section = str(getattr(ai, "section_path", "") or "")
     unit_path = str(getattr(unit, "chapter_path", "") or "") if unit is not None else ""
-    if re.search(r"技术附件|技术规格附件|技术参数附件|技术指标附件|技术需求附件", f"{section} {unit_path}"):
-        return "technical"
     text = " ".join(str(getattr(ai, name, "") or "") for name in ("section_path", "title", "source_quote"))
     if unit is not None:
         text += " " + str(getattr(unit, "raw_text", "") or "")
+    section_text = f"{section} {unit_path}"
+    commercial_obligation = re.search(
+        r"质保|保修|售后|热线|交付周期|交货期|交货周期|工期|付款|支付比例|预付款|保证金|发票|税率|"
+        r"报价|价格|履约|违约责任|培训服务",
+        text,
+    )
     tech_object = re.search(
         r"服务器|存储|交换机|路由器|防火墙|网关|算力|GPU|NPU|虚拟化|云平台|平台|集群|双活|容灾|国产化|信创|"
         r"操作系统|数据库|中间件|加密|国密|接口|协议|带宽|吞吐|并发|时延|延迟|架构|安全设备|软件平台|终端|"
         r"端口|电源|风扇|模块|板卡|槽位|转发率|包转发|管理口|热插拔|光模块|线缆|链路|"
+        r"传输|图像|PACS|HIS|DICOM|HL7|安防|"
         r"Gbps|Mbps|Tbps|Mpps|vCPU|IOPS|GB|TB|PB|\d+\s*核",
         text)
     quantified = re.search(
         r"\d+(?:\.\d+)?\s*(?:Gbps|Mbps|Tbps|Mpps|GE|核|vCPU|GB|TB|PB|IOPS|ms|μs|U|W|口|端口|台|套|路|节点|%)",
         text)
     tech_action = re.search(r"支持|具备|兼容|符合.{0,12}标准|通过.{0,12}检测|扩展|热插拔|对接|纳管|同步|采用|实现", text)
-    strong_token = re.search(r"Console|MGMT|SNMPv?\d*|VXLAN|M-LAG|SFP\+?|QSFP\+?|7\s*[×x]\s*24|Tbps|Gbps|Mbps|Mpps", text, re.I)
-    business_only = re.search(r"保证金|付款|营业执照|财务审计|营业范围|财务要求|信用|联合体", text)
+    # 7×24 既可是售后热线也可是技术支持，不单独作为技术强信号。
+    strong_token = re.search(r"Console|MGMT|SNMPv?\d*|VXLAN|M-LAG|SFP\+?|QSFP\+?|Tbps|Gbps|Mbps|Mpps", text, re.I)
+    business_only = re.search(r"保证金|付款|营业执照|财务审计|营业范围|财务要求|信用|联合体|质保|交付|售后", text)
+    if commercial_obligation:
+        return "commercial"
     if (strong_token or quantified or (tech_object and tech_action)) and not business_only:
         return "technical"
     value = str(getattr(ai, "requirement_domain", "") or "").strip().lower()
     if value in {"technical", "commercial"}:
         return value
-    value = str(getattr(unit, "requirement_domain", "") or "")
-    if value in {"technical", "commercial"}:
-        return value
-    if business_only:
+    unit_value = str(getattr(unit, "requirement_domain", "") or "").strip().lower() if unit is not None else ""
+    if unit_value in {"technical", "commercial"}:
+        return unit_value
+    if business_only or any(token in text for token in ("报价", "合同", "资格", "投标人须知", "评审", "评标", "履约")):
         return "commercial"
-    if any(token in text for token in ("报价", "合同", "资格", "投标人须知", "评审", "评标", "履约")):
-        return "commercial"
-    if any(token in text for token in _TECH_HINTS):
+    if _TECH_ATTACHMENT_HINT_RE.search(section_text) or any(token in text for token in _TECH_HINTS):
         return "technical"
     return "technical"
+
+
+def _domain_review_user_message(ai: Any, unit: Any = None, domain: str | None = None) -> str | None:
+    resolved = domain or _domain_for_requirement(ai, unit)
+    unit_path = str(getattr(unit, "chapter_path", "") or "") if unit is not None else ""
+    sec = f"{getattr(ai, 'section_path', '') or ''} {unit_path}"
+    if resolved == "commercial" and _TECH_ATTACHMENT_HINT_RE.search(sec):
+        return "该条款位于技术相关附件或章节，但内容属于质保、交付、付款或售后等商务义务，已保留商务归属没有改成技术；请核对招标文件的表种要求。"
+    return None
 
 def _is_format_table_title(text: str) -> bool:
     value = re.sub(r"\s+", "", str(text or ""))

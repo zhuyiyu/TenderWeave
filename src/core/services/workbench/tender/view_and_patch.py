@@ -917,7 +917,7 @@ class _TenderViewPatchMixin(_TenderBase):
         if extra_body:
             body.update(extra_body)
         if source_quote is not None:
-            body["requirement_text"] = source_quote[:500]
+            body["requirement_text"] = source_quote
         if chapter_id is not None:
             body["chapter_id"] = chapter_id
         if chapter_path is not None:
@@ -1211,18 +1211,18 @@ class _TenderViewPatchMixin(_TenderBase):
     ) -> dict[str, Any]:
         now = iso()
         body = dict(json_load(_rget(base_row, "body_json", "{}"), {}) or {}) if base_row is not None else {}
-        body.update({"requirement_text": quote[:500], "section_path": clause_label or body.get("section_path") or "",
+        body.update({"requirement_text": quote, "section_path": clause_label or body.get("section_path") or "",
                      "concise_item_name": title, "importance_level": level, "owner": body.get("owner") or "bidder",
                      "domain": domain, "classification": domain})
         if not body.get("anchors"):
-            body["anchors"] = [{"preview_id": None, "page": None, "method": "unlocated", "rects": [], "source_quote": quote[:500]}]
+            body["anchors"] = [{"preview_id": None, "page": None, "method": "unlocated", "rects": [], "source_quote": quote}]
         if base_row is None:
             body.setdefault("responsible_party", "投标人")
             body.setdefault("party_role_verbatim", "bidder")
             body.setdefault("softener_terms", [])
             body.setdefault("hidden_commercial_item", False)
         history = list(body.get("manual_corrections") or [])[-49:]
-        history.append({"field": action, "before": before, "after": after if after is not None else quote[:500],
+        history.append({"field": action, "before": before, "after": after if after is not None else quote,
                         "reason": reason, "operator": actor.operator, "created_at": now})
         body["manual_corrections"] = history
         if extra_body:
@@ -1235,7 +1235,7 @@ class _TenderViewPatchMixin(_TenderBase):
                    product_group,vendor_scope,material_kind,source_order,domain_needs_review)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (scope.project_id, scope.lot_id, req_id, 1, level, marker, clause_label[:64], title[:28],
-             source_doc_id, int(source_version), source_sha256, quote[:500],
+             source_doc_id, int(source_version), source_sha256, quote,
              str(_rget(base_row, "score_points")) if base_row is not None and _rget(base_row, "score_points") is not None else None,
              0, "added", 1, json_dump(body), actor.operator, now, chapter_id,
              (chapter_path or clause_label or "")[:200], domain,
@@ -1244,13 +1244,13 @@ class _TenderViewPatchMixin(_TenderBase):
              _rget(base_row, "material_kind") if base_row is not None else None, int(source_order), 0),
         )
         locator = {"source_ref": {"source_doc_id": source_doc_id, "version": int(source_version), "sha256": source_sha256},
-                   "status": "manual_located", "source_quote": quote[:500], "page": None}
+                   "status": "manual_located", "source_quote": quote, "page": None}
         conn.execute(
             """INSERT INTO tender_requirement_locators(project_id,lot_id,req_id,revision,locator_json)
                VALUES(?,?,?,?,?) ON CONFLICT(project_id,lot_id,req_id,revision) DO UPDATE SET locator_json=excluded.locator_json""",
             (scope.project_id, scope.lot_id, req_id, 1, json_dump(locator)),
         )
-        return {"req_id": req_id, "revision": 1, "source_quote": quote[:500], "title": title[:28],
+        return {"req_id": req_id, "revision": 1, "source_quote": quote, "title": title[:28],
                 "requirement_level": level, "requirement_domain": domain, "clause_label": clause_label[:64],
                 "is_current": True, "change_kind": "added"}
 
@@ -1371,7 +1371,7 @@ class _TenderViewPatchMixin(_TenderBase):
                 title = _derive_title(quotes[0], first.get("title") or _bget("title"), str(row["title"] or ""))
                 clause_label = str(first.get("clause_label") or _bget("clause_label") or row["clause_label"] or "")[:200]
                 history = list(old_body.get("manual_corrections") or [])[-49:]
-                history.append({"field": "split", "before": orig_quote[:500], "after": quotes, "reason": reason,
+                history.append({"field": "split", "before": orig_quote, "after": quotes, "reason": reason,
                                 "operator": actor.operator, "created_at": iso()})
                 new_rev = self._append_requirement_revision(
                     conn, scope, row, domain=domain, chapter_id=_rget(row, "chapter_id"), chapter_path=_rget(row, "chapter_path"),
@@ -1396,7 +1396,7 @@ class _TenderViewPatchMixin(_TenderBase):
                         domain=dom_i, source_doc_id=str(row["source_doc_id"]), source_version=int(row["source_version"]),
                         source_sha256=str(row["source_sha256"]), chapter_id=_rget(row, "chapter_id"),
                         chapter_path=_rget(row, "chapter_path"), source_order=max_order + offset, base_row=row,
-                        reason=reason, action="split", before=orig_quote[:500], after=q,
+                        reason=reason, action="split", before=orig_quote, after=q,
                     )
                     created_ids.append(nid)
                     after_snap.append(snap_i)
@@ -1451,7 +1451,7 @@ class _TenderViewPatchMixin(_TenderBase):
                 clause_label = str(_bget("clause_label", "section_path") or primary["clause_label"] or "")[:200]
                 old_body = json_load(primary["body_json"], {}) or {}
                 history = list(old_body.get("manual_corrections") or [])[-49:]
-                history.append({"field": "merge", "before": orig_quotes, "after": merged_quote[:500], "reason": reason,
+                history.append({"field": "merge", "before": orig_quotes, "after": merged_quote, "reason": reason,
                                 "operator": actor.operator, "created_at": iso(), "merged_req_ids": ids})
                 new_rev = self._append_requirement_revision(
                     conn, scope, primary, domain=domain, chapter_id=_rget(primary, "chapter_id"),
