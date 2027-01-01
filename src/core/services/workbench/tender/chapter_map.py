@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from typing import Any
 from core.grounding.anchor_verifier import compact
 from .cleaning import _all_repeated_noise, _chapter_classification, _chapter_has_decided_hint, _chapter_heading_parts, _is_chapter_header_cell, _is_chapter_placeholder, _is_empty_format_cells, _is_empty_format_table_row, _is_procurement_word_commercial_heading, _is_pure_blank_signature, _leading_clause_code, _repeated_line_keys, _strip_chapter_placeholders, _strip_pdf_running_headers_footers
-from .schemas import _ACTION_HINT_RE, _BLANK_SIGNATURE_FRAGMENT_RE, _CHAPTER_HEAD_RE, _CLAUSE_CODE_RE, _CLAUSE_START_RE, _CORE_CHAPTER_WORDS, _FORMAT_TITLE_RE, _HASH_MARK_RE, _HIDDEN_COMMERCIAL, _MULTI_TOC_SEG_RE, _SUBSTANTIVE_NUM_UNIT_RE, _TECH_HINTS, _TOC_LINE_RE, _clean_segment, _extract_banner_table_heading, _strip_page_noise
+from .schemas import _ACTION_HINT_RE, _BLANK_SIGNATURE_FRAGMENT_RE, _CHAPTER_HEAD_RE, _CLAUSE_CODE_RE, _CLAUSE_START_RE, _CORE_CHAPTER_WORDS, _FORMAT_TITLE_RE, _HASH_MARK_RE, _HIDDEN_COMMERCIAL, _MULTI_TOC_SEG_RE, _SUBSTANTIVE_NUM_UNIT_RE, _TOC_LINE_RE, _clean_segment, _extract_banner_table_heading, _strip_page_noise
 
 def _build_chapter_map(units: list[Any], *, procurement_word: bool = False) -> list[dict[str, Any]]:
     """Build a deterministic source-ordered chapter tree and classify it."""
@@ -150,13 +150,13 @@ _TECH_ATTACHMENT_HINT_RE = re.compile(r"技术附件|技术规格附件|技术�
 
 
 def _domain_for_requirement(ai: Any, unit: Any = None) -> str:
-    """章节/附件名只作弱提示：明确商务义务与已确认域不被附件名或 7×24 强行改写，明确技术规格仍归技术域。"""
-    section = str(getattr(ai, "section_path", "") or "")
-    unit_path = str(getattr(unit, "chapter_path", "") or "") if unit is not None else ""
+    """宿主已显式给出的 domain 永远优先；机器猜域只在宿主未提供 domain 时作为建议。"""
+    value = str(getattr(ai, "requirement_domain", "") or "").strip().lower()
+    if value in {"technical", "commercial"}:
+        return value
     text = " ".join(str(getattr(ai, name, "") or "") for name in ("section_path", "title", "source_quote"))
     if unit is not None:
         text += " " + str(getattr(unit, "raw_text", "") or "")
-    section_text = f"{section} {unit_path}"
     commercial_obligation = re.search(
         r"质保|保修|售后|热线|交付周期|交货期|交货周期|工期|付款|支付比例|预付款|保证金|发票|税率|"
         r"报价|价格|履约|违约责任|培训服务",
@@ -180,16 +180,11 @@ def _domain_for_requirement(ai: Any, unit: Any = None) -> str:
         return "commercial"
     if (strong_token or quantified or (tech_object and tech_action)) and not business_only:
         return "technical"
-    value = str(getattr(ai, "requirement_domain", "") or "").strip().lower()
-    if value in {"technical", "commercial"}:
-        return value
     unit_value = str(getattr(unit, "requirement_domain", "") or "").strip().lower() if unit is not None else ""
     if unit_value in {"technical", "commercial"}:
         return unit_value
     if business_only or any(token in text for token in ("报价", "合同", "资格", "投标人须知", "评审", "评标", "履约")):
         return "commercial"
-    if _TECH_ATTACHMENT_HINT_RE.search(section_text) or any(token in text for token in _TECH_HINTS):
-        return "technical"
     return "technical"
 
 

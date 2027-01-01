@@ -107,13 +107,48 @@ def _strip_pdf_running_headers_footers(units: list[Any]) -> list[Any]:
         result.append(clone)
     return result
 
-def _filter_toc_and_composition_clusters(units: list[Any]) -> list[Any]:
+def _fold_record(
+    trace: list[dict[str, Any]] | None, unit: Any, code: str, reason: str = "", *, stage: str = "clean"
+) -> None:
+    if trace is None:
+        return
+    trace.append({
+        "source_block_id": getattr(unit, "source_block_id", None),
+        "ordinal": int(getattr(unit, "ordinal", 0) or 0),
+        "stage": stage,
+        "code": code,
+        "reason": reason or code,
+        "text_preview": str(getattr(unit, "raw_text", "") or "")[:160],
+    })
+
+
+# 宿主派发路径下，带有义务/标记语义的块不因“目录/格式/封面”等字样被清洗折叠。
+_PRESERVE_OBLIGATION_RE = re.compile(
+    r"[★▲#＃]|必须|应当|不得|须|应(?:当)?|提供|报价|担保|履约|合同|付款|盖章|签章|公章|承担|负责|质保|保证金|否决|废标|无效"
+)
+
+
+def _has_obligation_signal(text: str) -> bool:
+    value = str(text or "")
+    return bool(
+        value.strip()
+        and (
+            _PRESERVE_OBLIGATION_RE.search(value)
+            or _CLAUSE_CODE_RE.search(value)
+            or _SUBSTANTIVE_NUM_UNIT_RE.search(value)
+        )
+    )
+
+
+def _filter_toc_and_composition_clusters(
+    units: list[Any], *, trace: list[dict[str, Any]] | None = None, stage: str = "prefilter"
+) -> list[Any]:
     """Drop explicit TOC clusters and inline composition enumerations."""
     if not units:
         return []
     from copy import copy as _copy
     texts = [str(getattr(unit, "raw_text", "") or "") for unit in units]
-    drop: set[int] = set()
+    drop_reason: dict[int, tuple[str, str]] = {}
     # TOC cluster after 目录: consecutive short heading-like lines >= 3, gaps <= 2.
     for index, text in enumerate(texts):
         if re.fullmatch(r"\s*目\s*录\s*", text or ""):
@@ -128,7 +163,8 @@ def _filter_toc_and_composition_clusters(units: list[Any]) -> list[Any]:
                     continue
                 break
             if len(candidates) >= 3:
-                drop.update(candidates)
+                for later in candidates:
+                    drop_reason.setdefault(later, ("toc_cluster", "目录簇中的章节目录行，已折叠"))
     # Duplicate chapter number in leading 15% TOC-like prefix: drop early copy.
     labels: dict[str, list[int]] = {}
     for index, text in enumerate(texts):
@@ -138,7 +174,7 @@ def _filter_toc_and_composition_clusters(units: list[Any]) -> list[Any]:
             labels.setdefault(match.group(1), []).append(index)
     for indices in labels.values():
         if len(indices) >= 2 and indices[0] < len(units) * 0.15:
-            drop.add(indices[0])
+            drop_reason[indices[0]] = ("toc_duplicate_prefix", "文首重复章节号，疑为目录副本，已折叠")
     # Inline composition enumeration: drop phrase unit and following enumeration lines.
     comp_phrase = re.compile(r"招标文件组成|采购文件由以下|包括以下(?:几)?部分|文件内容如下")
     enum_re = re.compile(
@@ -149,17 +185,23 @@ def _filter_toc_and_composition_clusters(units: list[Any]) -> list[Any]:
         if not first:
             continue
         if comp_phrase.search(first):
-            drop.add(index)
+            if not _has_obligation_signal(first):
+                drop_reason[index] = ("composition_phrase", "招标文件组成说明，已折叠")
             in_comp = True
             continue
         if in_comp:
             context = "\n".join(texts[max(0, index - 3):index])
             if re.search(r"[；;。、）)]$", first) and (enum_re.match(first) or comp_phrase.search(context)):
-                drop.add(index)
+                if not _has_obligation_signal(first):
+                    drop_reason[index] = ("composition_enum", "组成清单枚举行，已折叠")
                 continue
             if len(first) < 120:
                 in_comp = False
-    return [_copy(unit) for idx, unit in enumerate(units) if idx not in drop]
+    for idx, unit in enumerate(units):
+        if idx in drop_reason:
+            code, reason = drop_reason[idx]
+            _fold_record(trace, unit, code, reason, stage=stage)
+    return [_copy(unit) for idx, unit in enumerate(units) if idx not in drop_reason]
 
 # 明确报价义务、上限、预算/控制价与废标/无效后果：宁留勿删，优先于表头与金额特征判断。
 _PRICE_HARD_KEEP_RE = re.compile(
@@ -184,6 +226,15 @@ def _price_review_user_message(text: str) -> str | None:
     if ("|" in raw and re.search(r"序号|名称|单价", raw)) or re.search(r"\d+(?:\.\d+)?\s*(?:万元|元)", raw):
         return "该条含有报价上限或超限价处理要求，系统已保留没有删除；请核对它是否属于实质性废标条款，并在报价时确认满足该上限要求。"
     return None
+
+
+def _price_noise_user_message(text: str, cells: Sequence[str] | None = None, section_path: str = "") -> str:
+    """疑似纯格式/限价项的普通用户提示：已保留原文，仅提醒核对是否构成义务。"""
+    if _is_noise_table_row(text, cells, section_path) or _PRICE_HARD_KEEP_RE.search(str(text or "")):
+        if _PRICE_HARD_KEEP_RE.search(str(text or "")) or re.search(r"限价|预算|控制价|拦标价|万元|元", str(text or "")):
+            return "该条提到报价上限、预算或金额，系统已保留原文没有删除；请核对它是否属于必须响应的实质性废标条款，并在报价时确认满足要求。"
+        return "该条看起来像报价表或金额填写格式，系统已保留原文没有删除；格式要求也可能影响投标有效性，请核对它是否属于必须响应的义务。"
+    return "该条可能涉及报价格式或限价要求，系统已保留原文没有删除；请核对它是否属于必须响应的义务。"
 
 
 _MUST_OBLIGATION_KEEP_RE = re.compile(
@@ -213,11 +264,11 @@ def _is_noise_table_row(text: str, cells: Sequence[str] | None, section_path: st
         has_verb = bool(re.search(r"须|应|不得|支持|具备|提供|满足|实现|采用|负责|检测|通过", raw))
         if ratio >= 0.75 and not has_value and not has_verb:
             return True
-    if re.search(r"超过最高限价|高于最高限价|超最高限价|超过预算|高于预算", raw):
+    if re.search(r"超过预算|高于预算", raw):
         return False
     price_context = any(token in str(section_path or "") for token in ("预算", "限价", "报价", "分项报价", "价格"))
-    return bool((price_context or re.search(r"最高限价|预算金额|分项报价|合价|单价", raw))
-                and re.search(r"序号|品名|名称|数量|单位|单价|合价|最高限价|预算金额|万元|元", raw)
+    return bool((price_context or re.search(r"分项报价|合价|单价", raw))
+                and re.search(r"序号|品名|名称|数量|单位|单价|合价|万元|元", raw)
                 and re.search(r"[¥￥]\s*\d|\d+(?:\.\d+)?\s*(?:万元|元)", raw)
                 and not any(mark in raw for mark in ("★", "▲", "#", "＃"))
                 and not re.search(r"Gbps|Mbps|Tbps|\bTB\b|\bGB\b|\d+\s*(?:核|端口|路)|并发|时延|检测报告|评分|扣分", raw))
@@ -311,6 +362,7 @@ def _extract_bid_deadline_fallback(units: Sequence[Any]) -> tuple[str | None, st
     return None, ""
 
 def _is_empty_format_cells(raw_cells: Sequence[str]) -> bool:
+    """Shared value/index/marker/empty-tail judgment for structured cells and pipe rows."""
     cells = [str(cell or "").strip() for cell in raw_cells]
     if len(cells) < 2:
         return False
@@ -333,12 +385,16 @@ def _is_empty_format_cells(raw_cells: Sequence[str]) -> bool:
         for cell in non_empty
     )
 
-def _clean_units(units: list[Any]) -> tuple[list[Any], dict[str, int]]:
+def _clean_units(
+    units: list[Any], *, trace: list[dict[str, Any]] | None = None, preserve_obligations: bool = False
+) -> tuple[list[Any], dict[str, int]]:
     """Clean parsed units using corpus-wide repeated headers/footers.
 
     The immutable source_units remain evidence.  This projection strips
     repeated edge lines (normalising digits/version numbers), generic TOC,
     table headers, page numbers, signature templates and cover boilerplate.
+    ``preserve_obligations`` keeps blocks carrying requirement/obligation
+    signals in the host-agent path and records fold reasons into ``trace``.
     """
     from types import SimpleNamespace
 
@@ -406,6 +462,7 @@ def _clean_units(units: list[Any]) -> tuple[list[Any], dict[str, int]]:
                 for row in kept_rows
             ):
                 removed["blank_template"] += 1
+                _fold_record(trace, unit, "blank_table_template", "表格只有表头或空白格式，已折叠", stage="clean")
                 if cleaned:
                     cleaned[-1].skipped_following_gap = True
                 continue
@@ -434,27 +491,37 @@ def _clean_units(units: list[Any]) -> tuple[list[Any], dict[str, int]]:
         text = raw_full.strip()
         if not text:
             removed["blank"] += 1
+            _fold_record(trace, unit, "blank", "空白源块，已折叠", stage="clean")
             continue
         style_id = str(meta.get("style_id") or "").strip()
         if style_id and _TOC_STYLE_ID_RE.fullmatch(style_id):
-            in_toc = True
-            removed["cover_or_toc"] += 1
-            if cleaned:
-                cleaned[-1].skipped_following_gap = True
-            continue
+            if preserve_obligations and _has_obligation_signal(text):
+                pass
+            else:
+                in_toc = True
+                removed["cover_or_toc"] += 1
+                _fold_record(trace, unit, "toc_style", "目录样式段落，已折叠", stage="clean")
+                if cleaned:
+                    cleaned[-1].skipped_following_gap = True
+                continue
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         non_toc = [line for line in lines if not _is_toc_entry_line(line, in_toc=in_toc)]
+        keep_signal = bool(preserve_obligations and _has_obligation_signal(text))
         if not non_toc or (
             len(non_toc) < max(1, len(lines) // 3) and any("目录" in line or "..." in line or "…" in line for line in lines)
         ):
-            removed["cover_or_toc"] += 1
-            if cleaned:
-                cleaned[-1].skipped_following_gap = True
-            continue
+            if not keep_signal:
+                removed["cover_or_toc"] += 1
+                _fold_record(trace, unit, "toc_or_cover", "目录/封面/点线清单段，已折叠", stage="clean")
+                if cleaned:
+                    cleaned[-1].skipped_following_gap = True
+                continue
+            non_toc = lines
         first_non_toc = _strip_page_noise(non_toc[0])
-        if first_non_toc == "目录" or (in_toc and ("目录" in first_non_toc or "页码" in first_non_toc)):
+        if (first_non_toc == "目录" or (in_toc and ("目录" in first_non_toc or "页码" in first_non_toc))) and not keep_signal:
             in_toc = True
             removed["cover_or_toc"] += 1
+            _fold_record(trace, unit, "toc_heading", "目录标题段，已折叠", stage="clean")
             if cleaned:
                 cleaned[-1].skipped_following_gap = True
             continue
@@ -464,8 +531,10 @@ def _clean_units(units: list[Any]) -> tuple[list[Any], dict[str, int]]:
             and "★" not in first_non_toc
             and "▲" not in first_non_toc
             and not _CLAUSE_CODE_RE.search(first_non_toc)
+            and not keep_signal
         ):
             removed["cover_or_toc"] += 1
+            _fold_record(trace, unit, "toc_tab_page", "目录页码行，已折叠", stage="clean")
             if cleaned:
                 cleaned[-1].skipped_following_gap = True
             continue
@@ -503,7 +572,11 @@ def _clean_units(units: list[Any]) -> tuple[list[Any], dict[str, int]]:
                 and "|" in line
                 and _is_table_header_row([cell.strip() for cell in line.split("|")])
             )
-            if not preserve_table_header and _looks_like_noise(line, noise_keys):
+            if (
+                not preserve_table_header
+                and _looks_like_noise(line, noise_keys)
+                and not (preserve_obligations and _has_obligation_signal(line))
+            ):
                 if kept and (_is_pure_blank_signature(line) or _is_empty_format_table_row(line)):
                     hard_breaks.add(len(kept))
                 removed["running_header_footer" if _line_key(line) in noise_keys else "boilerplate"] += 1
@@ -558,13 +631,16 @@ def _clean_units(units: list[Any]) -> tuple[list[Any], dict[str, int]]:
         body = "\n".join(kept).strip()
         if not body:
             removed["blank_template"] += 1
+            _fold_record(trace, unit, "noise_or_blank_template", "重复页眉页脚/格式空行/模板段，已折叠", stage="clean")
             if cleaned:
                 cleaned[-1].skipped_following_gap = True
             continue
-        if ("目录" in body and len(body) <= 300) or (
+        body_has_signal = bool(preserve_obligations and _has_obligation_signal(body))
+        if (("目录" in body and len(body) <= 300) or (
             body.startswith("第一章 招标公告") and len(body) <= 260
-        ) or (body.startswith("格式文件") and len(body) <= 180 and "★" not in body and "▲" not in body):
+        ) or (body.startswith("格式文件") and len(body) <= 180 and "★" not in body and "▲" not in body)) and not body_has_signal:
             removed["cover_or_toc"] += 1
+            _fold_record(trace, unit, "cover_or_toc", "目录/公告/格式封面短段，已折叠", stage="clean")
             if body.strip() == "目录":
                 in_toc = True
             if cleaned:
@@ -572,8 +648,9 @@ def _clean_units(units: list[Any]) -> tuple[list[Any], dict[str, int]]:
             continue
         if index == 0 and len(body) <= 180 and (
             "招标文件" in body or "采购文件" in body or "项目名称" in body
-        ) and not any(mark in body for mark in ("★", "▲", "参数", "要求")):
+        ) and not any(mark in body for mark in ("★", "▲", "参数", "要求")) and not body_has_signal:
             removed["cover_or_toc"] += 1
+            _fold_record(trace, unit, "cover_block", "文首封面信息段，已折叠", stage="clean")
             if cleaned:
                 cleaned[-1].skipped_following_gap = True
             continue
@@ -713,26 +790,10 @@ def _is_pure_blank_signature(line: str) -> bool:
 def _is_empty_format_table_row(line: str) -> bool:
     if "|" not in (line or ""):
         return False
-    if "★" in line or "▲" in line or _CLAUSE_CODE_RE.search(line):
-        return False
     raw_cells = [cell.strip() for cell in line.split("|")]
     if len(raw_cells) < 2:
         return False
-    non_empty_all = [cell for cell in raw_cells if cell]
-    if non_empty_all and len({re.sub(r"\s+", "", cell) for cell in non_empty_all}) == 1:
-        sample = non_empty_all[0]
-        return not (
-            "★" in sample or "▲" in sample or _CLAUSE_CODE_RE.search(sample)
-            or _SUBSTANTIVE_NUM_UNIT_RE.search(sample) or _ACTION_HINT_RE.search(sample)
-        )
-    cells = raw_cells[1:] if re.fullmatch(r"[（(]?\d{1,4}[）).、]?", raw_cells[0]) else raw_cells
-    non_empty = [cell for cell in cells if cell]
-    if not non_empty:
-        return True
-    return all(
-        _is_chapter_header_cell(cell) or _is_chapter_placeholder(cell) or _is_pure_blank_signature(cell)
-        for cell in non_empty
-    )
+    return _is_empty_format_cells(raw_cells)
 
 def _line_key(line: str) -> str:
     value = re.sub(r"[Vv]?\d+", "#", line.strip())

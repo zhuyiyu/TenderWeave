@@ -108,7 +108,9 @@ def _repair_ai_quotes(requirements: list[_AIRequirement], units: list[Any]) -> l
         repaired.append(item)
     return repaired
 
-def _normalize_ai_requirements(requirements: list[_AIRequirement], units: list[Any]) -> list[_AIRequirement]:
+def _normalize_ai_requirements(
+    requirements: list[_AIRequirement], units: list[Any], *, host_agent: bool = False
+) -> list[_AIRequirement]:
     noise = _all_repeated_noise(units, _repeated_line_keys(units, total_pages=len(units)))
     result: list[_AIRequirement] = []
     seen: set[tuple[Any, ...]] = set()
@@ -185,6 +187,26 @@ def _normalize_ai_requirements(requirements: list[_AIRequirement], units: list[A
                 "word_req_cell_mode": bool(item.word_req_cell_mode or getattr(unit, "word_req_cell_mode", False)),
                 "is_companion_only": bool(item.is_companion_only or getattr(unit, "is_companion_only", False)),
             }))
+    if host_agent:
+        # 默认宿主派发路径：已提交的有效引文逐条保留，不用“无数字/竖线/编号/噪声/标题”语义规则静默淘汰；
+        # 每条可为同一源块拆出的多个条款，也可用 unit_ids 同时引用多个源块。
+        for item in expanded:
+            quote = str(item.source_quote or "")
+            if not quote.strip():
+                continue
+            result.append(item.model_copy(update={
+                "source_quote": quote,
+                "title": item.title or re.sub(r"^(?:★|▲)?\s*", "", quote.strip())[:28],
+            }))
+        repaired = _repair_ai_quotes(result, units)
+        guarded: list[_AIRequirement] = []
+        for item in repaired:
+            level = _deterministic_requirement_level(
+                item.importance_level, str(item.source_quote or ""),
+                str(getattr(item, "original_marker", None) or ""),
+            )
+            guarded.append(item.model_copy(update={"importance_level": level}) if level != item.importance_level else item)
+        return guarded
     for item in expanded:
         is_verified_split = bool(
             int(item.source_slice_total or 1) > 1

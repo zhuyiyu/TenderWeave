@@ -271,13 +271,11 @@ _TOC_PLAIN_RE = re.compile(
 def _is_noise_unmatched_line(text: str, chapter_classification: str = "") -> bool:
     """Filter TOC/cover/image/format-sample noise before unmatched-line checks.
 
-    Any line carrying a mandatory/key symbol (★/▲/#) outside ``template_skip``
-    chapters is ALWAYS exempt from noise filtering so symbol conservation and
-    unmatched-line gates can never miss real disqualifying clauses.
+    Any line carrying a mandatory/key symbol (★/▲/#) is ALWAYS exempt from noise
+    filtering so symbol conservation and unmatched-line gates never miss real
+    disqualifying clauses, including clauses placed in template-named chapters.
     """
     classification = str(chapter_classification or "")
-    if classification == "template_skip":
-        return True
     value = re.sub(r"\s+", " ", str(text or "")).strip()
     if not value:
         return True
@@ -426,7 +424,7 @@ def _tender_coverage_probe(
             continue
         if "....." in text or ("……" in text and len(text) < 80):
             continue
-        if len(_norm_verify_text(text)) < 5:
+        if len(_norm_verify_text(text)) < 2:
             continue
         for sym in source_symbols:
             source_symbols[sym] += text.count(sym)

@@ -19,7 +19,7 @@ from core.services.workbench.common import (
 )
 from core.services.workbench.repository import json_dump, json_load, new_id
 from .chapter_map import _domain_for_requirement, _domain_review_user_message, _hidden_commercial, _page_number
-from .cleaning import _detect_separated_tech_spec, _is_noise_table_row, _price_review_user_message
+from .cleaning import _detect_separated_tech_spec, _is_noise_table_row, _price_noise_user_message, _price_review_user_message
 from .normalize import _detect_bid_conflict, _page_for_quote, _timeline_payload
 from .schemas import (
     MATERIAL_KIND_ENUM,
@@ -49,6 +49,8 @@ class _TenderPublishMixin(_TenderBase):
         is_pdf_doc: bool,
         stage2_preview: dict[str, Any] | None,
         pdf_words: list[Any],
+        host_agent_mode: bool = False,
+        source_block_lookup: Mapping[int, list[str]] | None = None,
     ) -> tuple[list[dict[str, Any]], float]:
         locator_seconds = 0.0
         prepared_requirements: list[dict[str, Any]] = []
@@ -66,7 +68,9 @@ class _TenderPublishMixin(_TenderBase):
             source_quote_text = (
                 str(ai.source_quote or "") if ai.is_word_structured else str(ai.source_quote or "").strip()
             )
-            if len(source_quote_text.strip()) < 4:
+            if not source_quote_text.strip():
+                continue
+            if not host_agent_mode and len(source_quote_text.strip()) < 4:
                 continue
             marker_raw = str(getattr(ai, "original_marker", "") or "")
             qc = compact(source_quote_text)
@@ -79,7 +83,8 @@ class _TenderPublishMixin(_TenderBase):
                 or any(mt and (qc in mt or mt in qc) for mt in must_texts)
             )
             raw_cells = [part.strip() for part in re.split(r"\s*\|\s*|\t+", source_quote_text) if part.strip()]
-            if not must_or_star and _is_noise_table_row(source_quote_text, raw_cells, str(ai.section_path or "")):
+            price_noise = _is_noise_table_row(source_quote_text, raw_cells, str(ai.section_path or ""))
+            if not host_agent_mode and not must_or_star and price_noise:
                 continue
             req_id = f"REQ-{count:03d}"
             text_title = _strip_page_noise(ai.title or source_quote_text)[:28]
@@ -101,7 +106,7 @@ class _TenderPublishMixin(_TenderBase):
                     },
                 )
             ai_hidden = bool(_hidden_commercial(source_quote_text))
-            if ai_hidden:
+            if ai_hidden and not host_agent_mode:
                 ai_owner = "vendor"
             marker_hint = str(getattr(ai, "original_marker", None) or "")
             forced_level = _marker_level(source_quote_text)
@@ -297,9 +302,32 @@ class _TenderPublishMixin(_TenderBase):
                 "evidence_spans": list(ai.evidence_spans),
             }
             review_warnings: list[dict[str, Any]] = []
-            price_msg = _price_review_user_message(source_quote_text)
-            if price_msg:
-                review_warnings.append({"code": "PRICE_LIMIT_REVIEW", "severity": "warning", "user_message": price_msg})
+            host_trace = next(
+                (seg for seg in (getattr(ai, "source_segments", None) or [])
+                 if isinstance(seg, dict) and seg.get("host_trace")),
+                None,
+            )
+            if host_agent_mode:
+                if price_noise and not must_or_star:
+                    review_warnings.append({
+                        "code": "PRICE_LIMIT_REVIEW",
+                        "severity": "warning",
+                        "user_message": _price_noise_user_message(source_quote_text, raw_cells, str(ai.section_path or "")),
+                    })
+                else:
+                    price_msg = _price_review_user_message(source_quote_text)
+                    if price_msg:
+                        review_warnings.append({"code": "PRICE_LIMIT_REVIEW", "severity": "warning", "user_message": price_msg})
+                if (ai_hidden or bool(ai.hidden_commercial_item)) and ai_owner != "vendor":
+                    review_warnings.append({
+                        "code": "HIDDEN_COMMERCIAL_OWNER_REVIEW",
+                        "severity": "warning",
+                        "user_message": "该条含有续费、质保期后、备件或原厂等商务字样，但责任人按你提交的内容保留、没有自动改派给原厂；请核对是否应由原厂承担。",
+                    })
+            else:
+                price_msg = _price_review_user_message(source_quote_text)
+                if price_msg:
+                    review_warnings.append({"code": "PRICE_LIMIT_REVIEW", "severity": "warning", "user_message": price_msg})
             domain_msg = _domain_review_user_message(ai, matched_unit, requirement_domain)
             if domain_msg:
                 review_warnings.append({"code": "DOMAIN_SECTION_HINT_CONFLICT", "severity": "warning", "user_message": domain_msg})
@@ -326,8 +354,12 @@ class _TenderPublishMixin(_TenderBase):
                     "material_kind": material_kind,
                     "ai_owner": ai_owner,
                     "is_companion": item_is_companion,
-                    "domain_needs_review": 0 if (has_sent_provenance or matched_unit is not None) else 1,
+                    "domain_needs_review": (
+                        0 if (host_trace or {}).get("host_domain_provided") else 1
+                    ) if host_agent_mode else (0 if (has_sent_provenance or matched_unit is not None) else 1),
                     "warnings": review_warnings,
+                    "source_block_ids": list((source_block_lookup or {}).get(id(ai), [])),
+                    "source_unit_ids": list(ai.unit_ids or []),
                 }
             )
         return prepared_requirements, locator_seconds
@@ -752,6 +784,8 @@ class _TenderPublishMixin(_TenderBase):
         scope: Scope,
         source_doc_id: str,
         prepared_requirements: Sequence[dict[str, Any]],
+        *,
+        preserve_cross_source: bool = False,
     ) -> dict[str, Any]:
         """Plan merge-mode publication: keep other-source current rows, replace same-source rows, dedupe quotes."""
         src_key_row = conn.execute(
@@ -813,11 +847,16 @@ class _TenderPublishMixin(_TenderBase):
             item = dict(raw)
             q = compact(str(item.get("source_quote_text") or ""))
             g = group_key(item)
-            # 去重纳入产品/系统等上下文：同句不同系统各自成条，同系统同句仍去重。
-            if (q, g) in seen_keys:
+            # 去重纳入产品/系统与来源块上下文：同句跨章/跨来源仅聚类提示，不吞来源。
+            src_ctx = (
+                tuple(item.get("source_block_ids") or ()),
+                str(item.get("chapter_path") or ""),
+            ) if preserve_cross_source else ()
+            dedup_key = (q, g, *src_ctx)
+            if dedup_key in seen_keys:
                 continue
-            seen_keys.add((q, g))
-            if skip_other(q, g):
+            seen_keys.add(dedup_key)
+            if not preserve_cross_source and skip_other(q, g):
                 continue
             existing_id = next((rid for rid in same_by_quote.get(q, []) if rid not in used_same_ids), None)
             if existing_id is not None:
@@ -895,13 +934,17 @@ class _TenderPublishMixin(_TenderBase):
         manage_transaction: bool = True,
         merge_mode: str = "replace",
         merge_summary: dict[str, Any] | None = None,
+        host_agent_mode: bool = False,
     ) -> tuple[dict[str, Any], float]:
         pending_warnings = list(pending_warnings)
         merge_mode = str(merge_mode or "replace").strip().lower()
         if merge_mode not in {"replace", "merge"}:
             raise InvalidInputError("merge_mode 仅支持 replace / merge", field="merge_mode")
         merge_plan = (
-            self._merge_plan(conn, scope, source_doc_id, prepared_requirements)
+            self._merge_plan(
+                conn, scope, source_doc_id, prepared_requirements,
+                preserve_cross_source=host_agent_mode,
+            )
             if merge_mode == "merge"
             else None
         )
