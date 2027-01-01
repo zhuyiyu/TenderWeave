@@ -299,40 +299,109 @@ def _tender_basis(spec: dict[str, Any], conn: Any, scope: Any) -> tuple[bool, li
 
 def _visual(raw: Any, image_count: int, declared: dict[str, Any] | None = None) -> dict[str, Any]:
     base = declared if isinstance(declared, dict) else {}
+    explicit_unverified = False
+
+    def parse_verified(v: Any) -> bool | None:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            low = v.strip().casefold()
+            if low in {"1", "true", "yes", "y", "verified", "ok", "pass", "complete", "done"}:
+                return True
+            if low in {"0", "false", "no", "n", "unverified", "unchecked", "pending", "incomplete", "not_checked", "not_verified", "未验", "未核验", "未看图", "未完成"}:
+                return False
+        return None
+
+    def is_unverified_status(v: Any) -> bool:
+        s = str(v or "").strip().casefold()
+        if not s or s in {"no_images", "none", "not_applicable", "n/a", "na"}:
+            return False
+        return any(tok in s for tok in ("unverified", "unchecked", "pending", "incomplete", "partial", "not_checked", "not_verified", "missing", "未验", "未核", "未看", "未完成", "待核验"))
+
+    def positive_unchecked(v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, (list, tuple, set, dict)):
+            return len(v) > 0
+        try:
+            return float(v) > 0
+        except (TypeError, ValueError):
+            return str(v or "").strip().casefold() in {"true", "yes", "y", "unverified", "unchecked"}
+
+    unchecked_keys = ("unchecked_images", "images_unchecked", "unviewed_images", "unverified_images", "pending_images", "missing_images", "unchecked_count", "unverified_count", "unchecked", "unviewed")
     if isinstance(raw, dict):
         total = raw.get("images_total", raw.get("total", base.get("images_total", image_count)))
         checked = raw.get("images_checked", raw.get("checked", base.get("images_checked", 0)))
-        verified = raw.get("visual_verified", raw.get("verified", base.get("visual_verified")))
+        if "visual_verified" in raw:
+            verified = raw.get("visual_verified")
+        elif "verified" in raw:
+            verified = raw.get("verified")
+        elif "visual_verified" in base:
+            verified = base.get("visual_verified")
+        else:
+            verified = base.get("verified")
         if isinstance(checked, bool):
             checked = 0
             if verified is None:
                 verified = False
         if isinstance(total, bool):
             total = 0
-        if isinstance(verified, str):
-            verified = verified.strip().casefold() in {"1", "true", "yes", "y"}
+        parsed_verified = parse_verified(verified)
+        if parsed_verified is not None:
+            verified = parsed_verified
+            if parsed_verified is False:
+                explicit_unverified = True
+        if is_unverified_status(raw.get("status", raw.get("visual_status", raw.get("image_status", base.get("status"))))):
+            explicit_unverified = True
+        if any(positive_unchecked(raw.get(key, base.get(key))) for key in unchecked_keys):
+            explicit_unverified = True
     elif isinstance(raw, list):
         total, checked, verified = image_count, len(raw), len(raw) >= image_count
     elif isinstance(raw, bool):
-        total, checked, verified = image_count, 0, False
+        total, checked, verified = image_count, 0, raw
+        if not raw:
+            explicit_unverified = True
     elif raw is None:
-        total, checked, verified = base.get("images_total", image_count), base.get("images_checked", 0), base.get("visual_verified", image_count == 0)
+        total, checked = base.get("images_total", image_count), base.get("images_checked", 0)
+        if "visual_verified" in base:
+            verified = base.get("visual_verified")
+        elif "verified" in base:
+            verified = base.get("verified")
+        else:
+            verified = image_count == 0
         if isinstance(checked, bool):
             checked = 0
             if verified is None:
                 verified = False
+        if "visual_verified" in base or "verified" in base:
+            parsed_verified = parse_verified(verified)
+            if parsed_verified is not None:
+                verified = parsed_verified
+                if parsed_verified is False:
+                    explicit_unverified = True
+        if is_unverified_status(base.get("status", base.get("visual_status", base.get("image_status")))):
+            explicit_unverified = True
+        if any(positive_unchecked(base.get(key)) for key in unchecked_keys):
+            explicit_unverified = True
     else:
         raise InvalidInputError("visual_coverage 格式非法", field="visual_coverage")
     try:
         total_i, checked_i = max(0, int(total)), max(0, int(checked))
     except (TypeError, ValueError) as exc:
         raise InvalidInputError("visual_coverage 计数必须为整数", field="visual_coverage") from exc
+    effective_total = max(image_count, total_i)
     total_ok = total_i >= image_count
-    counts_ok = image_count == 0 or (total_ok and checked_i >= image_count)
+    counts_ok = effective_total == 0 or (total_ok and checked_i >= effective_total)
     verified_b = bool(verified) if verified is not None else counts_ok
-    ok = image_count == 0 or (verified_b and counts_ok)
-    status = "no_images" if image_count == 0 else ("verified" if ok else "unverified")
-    return {"images_total": image_count, "images_checked": checked_i, "visual_verified": True if image_count == 0 else ok, "declared_images_total": total_i, "actual_image_count": image_count, "visual_ok": ok, "status": status}
+    if effective_total == 0:
+        ok = not explicit_unverified
+        status = "no_images" if ok else "unverified"
+        visual_verified = ok
+    else:
+        ok = bool(verified_b and counts_ok and not explicit_unverified)
+        status = "verified" if ok else "unverified"
+        visual_verified = ok
+    return {"images_total": effective_total, "effective_images_total": effective_total, "images_checked": checked_i, "visual_verified": visual_verified, "declared_images_total": total_i, "actual_image_count": image_count, "visual_ok": ok, "status": status, "explicit_unverified": explicit_unverified}
 
 
 def _independence(result: dict[str, Any], writer: str | None) -> dict[str, Any]:
@@ -469,7 +538,7 @@ def _prep(kind: str, fn: str, data: bytes, parts_count: Any, units_per_part: Any
     _need(not kept, "声明范围内没有可审正文块", code="EMPTY_REVIEW_SCOPE", field="scope")
     image_count = int(parsed.get("image_count") or 0)
     visual_decl = dict(spec.get("visual_coverage") or {}) if isinstance(spec.get("visual_coverage"), dict) else {}
-    for key in ("visual_verified", "images_checked", "images_total"):
+    for key in ("visual_verified", "images_checked", "images_total", "visual_status", "image_status", "unchecked_images", "images_unchecked", "unviewed_images", "unverified_images", "pending_images", "missing_images"):
         if key in spec and key not in visual_decl:
             visual_decl[key] = spec[key]
     visual = _visual(visual_decl or None, image_count, {})
@@ -490,8 +559,8 @@ def _prep(kind: str, fn: str, data: bytes, parts_count: Any, units_per_part: Any
         unrev.append("仅查废标红线项（未查评分/一致性等范围）")
     if not has_tender:
         unrev.append("缺少招标依据（无招标依据）：仅审稿件内部一致性，不得宣称符合招标要求")
-    if image_count > 0 and not visual["visual_ok"]:
-        unrev.append(f"内嵌图片未完成视觉核验（未看图，已核 {visual['images_checked']}/{image_count}）")
+    if not visual["visual_ok"]:
+        unrev.append(f"内嵌图片未完成视觉核验（未看图，已核 {visual['images_checked']}/{visual['images_total']}）")
     unrev = list(dict.fromkeys(unrev))
     scope_boundary = {"included_chapters": included_ch, "requested_chapters": includes, "excluded_chapters": excluded_ch, "excluded_vendors": vendors, "only_disqualifiers": only_disq, "declared_scope": declared, "max_rounds": max_rounds, "has_tender_basis": has_tender, "tender_basis_available": has_tender, "unreviewed_scope": unrev, "whole_book_pass_allowed": False, "compliance_claim_allowed": False, "statement": "本次为声明范围内的只读独立盲审；部分审查、未看图、缺依据或未独立复核时不得宣称整本合格或符合招标要求。"}
     writer = str(spec.get("writer_session") or spec.get("writer_session_ref") or spec.get("writer_session_id") or spec.get("writing_session") or spec.get("source_session") or spec.get("source_session_ref") or "").strip() or None
@@ -504,7 +573,7 @@ def _prep(kind: str, fn: str, data: bytes, parts_count: Any, units_per_part: Any
 def _pkt(domain: WorkDomain, run_id: str, scope: Any, part_id: str, base_rev: int, ref: dict[str, Any], chunk: list[dict[str, Any]], info: dict[str, Any]) -> dict[str, Any]:
     e, kind = chunk[0], domain.kind
     core = _base_pkt(domain, run_id, scope, part_id, base_rev, ref, info)
-    core.update({"read_only": True, "review_kind": kind, "targets": e["targets"], "sources": e["sources"], "scope_boundary": e["scope_boundary"], "tender_basis": e["tender_basis"], "has_tender_basis": e["has_tender_basis"], "tender_basis_available": e["has_tender_basis"], "tender_sources": e["tender_sources"], "visual_coverage": e["visual_coverage"], "max_rounds": e["max_rounds"], "declared_scope": e["declared_scope"], "bid_meta": e["bid_meta"], "image_audit": {"embedded_image_count": int(e["bid_meta"]["image_count"]), "images_total": int(e["visual_coverage"]["images_total"]), "images_checked": int(e["visual_coverage"]["images_checked"]), "status": e["visual_coverage"]["status"]}, "isolation": {"read_only": True, "no_writer_history": True, "allowed_inputs": ["declared_scope", "tender_basis", "target_bid", "prev_findings_optional"], "forbidden": ["writer_history", "draft_history", "project_db", "global_memory", "prior_conclusions", "writer_notes"]}, "session_policy": {"require_independent_reviewer": True, "record_reviewer_and_writer_sessions": True, "self_review_must_be_labeled": True}})
+    core.update({"read_only": True, "review_kind": kind, "targets": e["targets"], "sources": e["sources"], "scope_boundary": e["scope_boundary"], "tender_basis": e["tender_basis"], "has_tender_basis": e["has_tender_basis"], "tender_basis_available": e["has_tender_basis"], "tender_sources": e["tender_sources"], "visual_coverage": e["visual_coverage"], "max_rounds": e["max_rounds"], "declared_scope": e["declared_scope"], "bid_meta": e["bid_meta"], "image_audit": {"embedded_image_count": int(e["bid_meta"]["image_count"]), "images_total": int(e["visual_coverage"]["images_total"]), "effective_images_total": int(e["visual_coverage"]["images_total"]), "declared_images_total": int(e["visual_coverage"].get("declared_images_total", 0)), "images_checked": int(e["visual_coverage"]["images_checked"]), "status": e["visual_coverage"]["status"]}, "isolation": {"read_only": True, "no_writer_history": True, "allowed_inputs": ["declared_scope", "tender_basis", "target_bid", "prev_findings_optional"], "forbidden": ["writer_history", "draft_history", "project_db", "global_memory", "prior_conclusions", "writer_notes"]}, "session_policy": {"require_independent_reviewer": True, "record_reviewer_and_writer_sessions": True, "self_review_must_be_labeled": True}})
     if kind == "review.recheck" or e["prev_findings"]:
         core["prev_findings"] = e["prev_findings"]
     first = e["targets"][0] if e["targets"] else {"id": "B0001", "chapter": "全文", "location": "段落1"}
@@ -604,9 +673,53 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
     else:
         raise InvalidInputError("unverified_scope 必须为数组", field="unverified_scope")
     image_count = int((pkt.get("bid_meta") or {}).get("image_count") or 0)
-    visual = _visual(result.get("visual_coverage"), image_count, {})
+    visual_keys = ("visual_verified", "verified", "images_checked", "checked", "images_total", "total", "status", "visual_status", "image_status", "unchecked_images", "images_unchecked", "unviewed_images", "unverified_images", "pending_images", "missing_images", "unchecked_count", "unverified_count", "unchecked", "unviewed")
+    raw_visual = result.get("visual_coverage")
+    if isinstance(raw_visual, dict):
+        vraw: Any = dict(raw_visual)
+        for key in visual_keys:
+            if key in result and key not in vraw:
+                vraw[key] = result[key]
+    elif raw_visual is None:
+        top_visual = {k: result[k] for k in visual_keys if k in result}
+        vraw = top_visual or None
+    else:
+        vraw = raw_visual
+    pkt_visual = pkt.get("visual_coverage") if isinstance(pkt.get("visual_coverage"), dict) else {}
+    try:
+        pkt_total = max(0, int(pkt_visual.get("images_total") or pkt_visual.get("declared_images_total") or 0))
+    except (TypeError, ValueError):
+        pkt_total = 0
+    try:
+        pkt_checked = max(0, int(pkt_visual.get("images_checked") or 0))
+    except (TypeError, ValueError):
+        pkt_checked = 0
+    pkt_declared_unviewed = image_count == 0 and pkt_total > 0 and pkt_checked < pkt_total
+    pkt_unverified = bool(pkt_visual.get("explicit_unverified") is True or pkt_declared_unviewed)
+    if isinstance(vraw, dict):
+        try:
+            cur_total = max(0, int(vraw.get("images_total", vraw.get("total", 0)) or 0))
+        except (TypeError, ValueError):
+            cur_total = 0
+        if pkt_total > cur_total:
+            vraw["images_total"] = pkt_total
+        if pkt_unverified:
+            vraw["status"] = "unverified"
+            vraw["visual_verified"] = False
+    elif vraw is None and (pkt_total > 0 or pkt_unverified):
+        vraw = {"images_total": pkt_total, "images_checked": 0}
+        if pkt_unverified:
+            vraw["status"] = "unverified"
+            vraw["visual_verified"] = False
+    elif isinstance(vraw, bool) and (pkt_total > 0 or pkt_unverified):
+        vraw = {"images_total": pkt_total, "images_checked": 0, "visual_verified": vraw}
+        if pkt_unverified:
+            vraw["status"] = "unverified"
+            vraw["visual_verified"] = False
+    visual = _visual(vraw, image_count, {})
     visual_ok = bool(visual["visual_ok"])
-    image_audit = {"embedded_image_count": image_count, "images_total": image_count, "images_checked": visual["images_checked"], "status": visual["status"], "note": "本地文档解析实际检测内嵌图片计数；未看齐不得放行" if image_count > 0 else "本地文档解析未检测到内嵌图片"}
+    effective_total = int(visual["images_total"])
+    image_audit = {"embedded_image_count": image_count, "images_total": effective_total, "effective_images_total": effective_total, "declared_images_total": int(visual.get("declared_images_total", 0)), "images_checked": visual["images_checked"], "status": visual["status"], "note": ("本地文档解析实际检测内嵌图片计数；存在声明图片未看齐或显式未验视觉，强制标未验" if not visual_ok else ("本地文档解析实际检测内嵌图片已看齐" if image_count > 0 else "本地文档解析未检测到内嵌图片"))}
     extra_meta = m.get("extra") if isinstance(m.get("extra"), dict) else {}
     snapshot = extra_meta.get("review_snapshot") if isinstance(extra_meta.get("review_snapshot"), dict) else {}
     snapshot_writer = snapshot.get("writer_session_ref") or snapshot.get("writer_session") or snapshot.get("writer_session_id") or snapshot.get("source_session_ref") or snapshot.get("source_session") or extra_meta.get("writer_session_ref")
@@ -633,8 +746,8 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
         msg = f"未审范围：排除厂商 {v}"
         if msg not in unv:
             unv.append(msg)
-    if image_count > 0 and not visual_ok and not any("视觉核验" in x for x in unv):
-        unv.append(f"内嵌图片未完成视觉核验（未看图，已核 {visual['images_checked']}/{image_count}）")
+    if not visual_ok and not any("视觉核验" in x for x in unv):
+        unv.append(f"内嵌图片未完成视觉核验（未看图，已核 {visual['images_checked']}/{effective_total}）")
     if not has_tender and not any("缺少招标依据" in x for x in unv):
         unv.append("缺少招标依据（无招标依据）：仅审稿件内部一致性，不得宣称符合招标要求")
     if not indep["independence_verified"] and not any("待独立复核" in x for x in unv):
@@ -657,7 +770,7 @@ def _chk(conn: Any, scope: Any, paths: Any, m: dict[str, Any], meta: dict[str, A
     if not indep["independence_verified"]:
         add_anom("PENDING_INDEPENDENT_REVIEW", str(indep["independence_note"]))
     if not visual_ok:
-        add_anom("MISSING_VISUAL_CHECK", f"图片未核验 {visual['images_checked']}/{image_count}")
+        add_anom("MISSING_VISUAL_CHECK", f"图片未核验 {visual['images_checked']}/{effective_total}")
     if not has_tender:
         add_anom("NO_TENDER_BASIS", "无招标依据，仅审内部一致性")
     if not scope_complete:
