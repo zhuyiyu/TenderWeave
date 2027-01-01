@@ -13,11 +13,12 @@ from core.errors import (
     ScopeDeniedError,
     TenderDeadlineExceededError,
 )
+from core.grounding.anchor_verifier import compact
 from core.models import ActorContext, Scope
 from core.services.workbench.common import _levels, _requirement, LEVELS
 from core.services.workbench.repository import StaleRevisionError, iso, json_dump, json_load, new_id
 from .normalize import _clean_timeline_data, _valid_scaled_rect
-from .schemas import _TIMELINE_FIELDS, _TenderBase
+from .schemas import _TIMELINE_FIELDS, _TenderBase, _marker_level, _original_marker
 from .warnings_and_resume import _rollover_open_warnings
 
 
@@ -27,6 +28,78 @@ REQUIREMENT_PATCH_FIELDS = frozenset(
 _DOMAIN_PATCH_FIELDS = frozenset({"domain", "requirement_domain", "classification"})
 _SUBSTANTIVE_REQUIREMENT_PATCH_FIELDS = frozenset({"requirement_level", "lot_id"})
 _QUOTE_KEY = "source_quote_preserved"
+_STRUCTURAL_ACTIONS = frozenset({"add", "split", "merge"})
+_ACTION_ALIAS = {
+    "modify": "modify", "update": "modify", "edit": "modify",
+    "add": "add", "新增": "add", "split": "split", "拆分": "split",
+    "merge": "merge", "合并": "merge",
+}
+
+
+def _rget(row: Any, key: str, default: Any = None) -> Any:
+    try:
+        keys = row.keys()
+    except AttributeError:
+        if isinstance(row, Mapping):
+            return row.get(key, default)
+        return getattr(row, key, default)
+    return row[key] if key in keys else default
+
+
+def _clean_structural_reason(reason: Any) -> str:
+    if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+        raise InvalidInputError("人工纠正原因 reason 不能为空且不超过 500 字", field="reason")
+    return reason.strip()
+
+
+def _norm_domain(raw: Any, default: str = "technical") -> str:
+    low = str(raw or "").strip().lower()
+    if not low:
+        return default
+    mapping = {"technical": "technical", "technical_core": "technical", "commercial": "commercial", "commercial_core": "commercial"}
+    if low not in mapping:
+        raise InvalidInputError("domain 取值仅支持 technical / commercial", field="domain")
+    return mapping[low]
+
+
+def _norm_level(raw: Any, quote: str, default: str = "normal") -> str:
+    if raw is None or str(raw).strip() == "":
+        inferred = _marker_level(quote) or default
+        if inferred == "normal" and any(tok in quote for tok in ("评分", "得分", "分值")):
+            inferred = "scoring"
+        return inferred if inferred in LEVELS else default
+    low = str(raw).strip().lower()
+    alias = {"star": "star_disqualify", "★": "star_disqualify", "triangle": "triangle_key", "▲": "triangle_key",
+             "scoring": "scoring", "normal": "normal", "评分": "scoring", "普通": "normal"}
+    low = alias.get(low, low)
+    if low not in LEVELS:
+        raise InvalidInputError("requirement_level 取值不合法", field="level")
+    return low
+
+
+def _derive_title(quote: str, title: Any = None, fallback: str = "") -> str:
+    if isinstance(title, str) and title.strip():
+        return title.strip()[:200]
+    clean = re.sub(r"^(?:★|▲|#|＊|\*)?\s*(?:\d+(?:\.\d+)*[.\s、]|[（(][一二三四五六七八九十\d]+[）)])?\s*", "", str(quote or "").strip())
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return (clean[:28] or fallback or "人工补录条款")[:200]
+
+
+def _parse_structural_items(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, str):
+        loaded = json_load(raw, None)
+        raw = loaded if loaded is not None else raw
+    if not isinstance(raw, list) or len(raw) < 2:
+        raise InvalidInputError("split 需提供至少 2 条 items（每项含原文 quote）", field="items")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if isinstance(item, str):
+            out.append({"quote": item})
+        elif isinstance(item, Mapping):
+            out.append(dict(item))
+        else:
+            raise InvalidInputError("items 元素须为字符串或对象", field="items", details={"index": idx})
+    return out
 
 
 def normalize_requirement_patch(field: Any, value: Any, reason: Any) -> tuple[str, Any, str]:
@@ -832,12 +905,19 @@ class _TenderViewPatchMixin(_TenderBase):
         actor: ActorContext,
         extra_body: dict[str, Any] | None = None,
         column_updates: dict[str, Any] | None = None,
+        source_quote: str | None = None,
+        title: str | None = None,
+        clause_label: str | None = None,
+        change_kind: str | None = None,
+        source_order: int | None = None,
     ) -> int:
         revision = int(row["revision"]) + 1
         body = json_load(row["body_json"], {}) or {}
         body["requirement_domain"] = domain
         if extra_body:
             body.update(extra_body)
+        if source_quote is not None:
+            body["requirement_text"] = source_quote[:500]
         if chapter_id is not None:
             body["chapter_id"] = chapter_id
         if chapter_path is not None:
@@ -853,9 +933,18 @@ class _TenderViewPatchMixin(_TenderBase):
             created_at=iso(),
         )
         for col, val in (column_updates or {}).items():
-            if col in {"requirement_level", "domain_needs_review"}:
+            if col in {"requirement_level", "domain_needs_review", "title", "clause_label", "source_quote",
+                       "source_order", "change_kind", "original_marker", "chapter_id", "chapter_path"}:
                 values[col] = val
-        values["source_quote"] = row["source_quote"]
+        values["source_quote"] = row["source_quote"] if source_quote is None else source_quote
+        if title is not None:
+            values["title"] = title
+        if clause_label is not None:
+            values["clause_label"] = clause_label
+        if change_kind is not None:
+            values["change_kind"] = change_kind
+        if source_order is not None:
+            values["source_order"] = source_order
         if chapter_id is not None:
             values["chapter_id"] = chapter_id
         if chapter_path is not None:
@@ -1071,11 +1160,387 @@ class _TenderViewPatchMixin(_TenderBase):
             stale += int(int(r["needs_sync"] or 0) == 1 or req_rev != int(r["requirement_revision"] or 0))
         return sorted(set(affected)), stale
 
+    @staticmethod
+    def _find_quote_location(conn, scope: Scope, quote: str) -> dict[str, Any] | None:
+        target = compact(str(quote or ""))
+        if not target:
+            return None
+        rows = conn.execute(
+            "SELECT su.source_doc_id,su.page_or_section,su.raw_text,s.version,s.sha256 "
+            "FROM source_units su JOIN sources s ON s.project_id=su.project_id AND s.lot_id=su.lot_id "
+            "AND s.source_doc_id=su.source_doc_id WHERE su.project_id=? AND su.lot_id=? ORDER BY su.ordinal",
+            (scope.project_id, scope.lot_id),
+        ).fetchall()
+        for row in rows:
+            if target in compact(str(row["raw_text"] or "")):
+                return {"source_doc_id": str(row["source_doc_id"]), "version": int(row["version"] or 1),
+                        "sha256": str(row["sha256"] or "0" * 64), "page_or_section": str(row["page_or_section"] or "")}
+        return None
+
+    @staticmethod
+    def _next_req_id(conn, scope: Scope) -> str:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(CAST(SUBSTR(req_id,5) AS INTEGER)),0) FROM v11_requirements "
+            "WHERE project_id=? AND lot_id=? AND req_id LIKE 'REQ-%'",
+            (scope.project_id, scope.lot_id),
+        ).fetchone()
+        return f"REQ-{int(row[0] or 0) + 1:03d}"
+
+    @staticmethod
+    def _req_snapshot(row: Any) -> dict[str, Any]:
+        return {"req_id": str(row["req_id"]), "revision": int(row["revision"]),
+                "source_quote": str(row["source_quote"] or ""), "title": str(row["title"] or ""),
+                "requirement_level": str(row["requirement_level"] or "normal"),
+                "requirement_domain": str(_rget(row, "requirement_domain", "technical") or "technical"),
+                "clause_label": str(row["clause_label"] or ""), "is_current": bool(row["is_current"]),
+                "change_kind": str(row["change_kind"] or "unchanged")}
+
+    @staticmethod
+    def _snapshot_by_key(conn, scope: Scope, req_id: str, revision: int) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT * FROM v11_requirements WHERE project_id=? AND lot_id=? AND req_id=? AND revision=?",
+            (scope.project_id, scope.lot_id, req_id, revision),
+        ).fetchone()
+        return _TenderViewPatchMixin._req_snapshot(row) if row is not None else {}
+
+    def _insert_manual_requirement(
+        self, conn, scope: Scope, actor: ActorContext, *, req_id: str, quote: str, title: str, clause_label: str,
+        level: str, domain: str, source_doc_id: str, source_version: int, source_sha256: str,
+        chapter_id: str | None, chapter_path: str | None, source_order: int, base_row: Any = None,
+        reason: str, action: str, before: Any = None, after: Any = None, extra_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = iso()
+        body = dict(json_load(_rget(base_row, "body_json", "{}"), {}) or {}) if base_row is not None else {}
+        body.update({"requirement_text": quote[:500], "section_path": clause_label or body.get("section_path") or "",
+                     "concise_item_name": title, "importance_level": level, "owner": body.get("owner") or "bidder",
+                     "domain": domain, "classification": domain})
+        if not body.get("anchors"):
+            body["anchors"] = [{"preview_id": None, "page": None, "method": "unlocated", "rects": [], "source_quote": quote[:500]}]
+        if base_row is None:
+            body.setdefault("responsible_party", "投标人")
+            body.setdefault("party_role_verbatim", "bidder")
+            body.setdefault("softener_terms", [])
+            body.setdefault("hidden_commercial_item", False)
+        history = list(body.get("manual_corrections") or [])[-49:]
+        history.append({"field": action, "before": before, "after": after if after is not None else quote[:500],
+                        "reason": reason, "operator": actor.operator, "created_at": now})
+        body["manual_corrections"] = history
+        if extra_body:
+            body.update(extra_body)
+        marker = _original_marker(quote)
+        conn.execute(
+            """INSERT INTO v11_requirements(project_id,lot_id,req_id,revision,requirement_level,original_marker,
+                   clause_label,title,source_doc_id,source_version,source_sha256,source_quote,score_points,level_needs_review,
+                   change_kind,is_current,body_json,operator,created_at,chapter_id,chapter_path,requirement_domain,
+                   product_group,vendor_scope,material_kind,source_order,domain_needs_review)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (scope.project_id, scope.lot_id, req_id, 1, level, marker, clause_label[:64], title[:28],
+             source_doc_id, int(source_version), source_sha256, quote[:500],
+             str(_rget(base_row, "score_points")) if base_row is not None and _rget(base_row, "score_points") is not None else None,
+             0, "added", 1, json_dump(body), actor.operator, now, chapter_id,
+             (chapter_path or clause_label or "")[:200], domain,
+             _rget(base_row, "product_group") if base_row is not None else None,
+             _rget(base_row, "vendor_scope") if base_row is not None else None,
+             _rget(base_row, "material_kind") if base_row is not None else None, int(source_order), 0),
+        )
+        locator = {"source_ref": {"source_doc_id": source_doc_id, "version": int(source_version), "sha256": source_sha256},
+                   "status": "manual_located", "source_quote": quote[:500], "page": None}
+        conn.execute(
+            """INSERT INTO tender_requirement_locators(project_id,lot_id,req_id,revision,locator_json)
+               VALUES(?,?,?,?,?) ON CONFLICT(project_id,lot_id,req_id,revision) DO UPDATE SET locator_json=excluded.locator_json""",
+            (scope.project_id, scope.lot_id, req_id, 1, json_dump(locator)),
+        )
+        return {"req_id": req_id, "revision": 1, "source_quote": quote[:500], "title": title[:28],
+                "requirement_level": level, "requirement_domain": domain, "clause_label": clause_label[:64],
+                "is_current": True, "change_kind": "added"}
+
+    @staticmethod
+    def _deviation_stats_for(conn, scope: Scope, req_ids: list[str]) -> tuple[list[str], int]:
+        affected: list[str] = []
+        stale = 0
+        for rid in dict.fromkeys(req_ids):
+            ids, stale = _TenderViewPatchMixin._deviation_patch_stats(conn, scope, rid)
+            affected.extend(ids)
+        return sorted(set(affected)), stale
+
+    @staticmethod
+    def _non_empty_deviation_responses(conn, scope: Scope) -> int:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM deviation_current c JOIN deviation_rows_v11 d "
+            "ON d.project_id=c.project_id AND d.lot_id=c.lot_id AND d.row_id=c.row_id AND d.revision=c.current_revision "
+            "WHERE c.project_id=? AND c.lot_id=? AND c.is_deleted=0 AND TRIM(COALESCE(d.response_text,'')) <> ''",
+            (scope.project_id, scope.lot_id),
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+
+    def _patch_requirement_structural(self, scope: Scope, actor: ActorContext, req_id: str, body, action: str, _bget) -> dict[str, Any]:
+        reason = _clean_structural_reason(_bget("reason"))
+        op_key = str(_bget("operation_key") or new_id("PATCH"))
+        expected_base, expected_rev = _bget("expected_baseline_revision"), _bget("expected_revision")
+        raw_request = body.model_dump(mode="json") if hasattr(body, "model_dump") else dict(body)
+        request = {**raw_request, "operation_key": op_key, "action": action}
+        quote_in = str(_bget("source_quote", "quote", "text") or "").strip()
+        items_raw = _bget("items", "values")
+        with self.repo.transaction(scope, actor) as (_, conn, _repo):
+            previous = self.repo.idempotent(conn, scope, actor, "tender.requirement", op_key, request)
+            if previous:
+                return previous
+            state = self.repo.state(conn, scope)
+            if expected_base is not None and int(state["baseline_revision"]) != int(expected_base):
+                raise StaleRevisionError(
+                    "招标基线已更新，请刷新后重试", details={"current_revision": int(state["baseline_revision"])}
+                )
+            before_rev, dev_before = int(state["baseline_revision"]), int(state["deviation_revision"])
+            non_empty_before = self._non_empty_deviation_responses(conn, scope)
+            created_ids: list[str] = []
+            removed_ids: list[str] = []
+            touched: list[str] = []
+            before_snap: list[dict[str, Any]] = []
+            after_snap: list[dict[str, Any]] = []
+            primary_req, primary_rev, changed_count = "", 0, 0
+            warnings: list[dict[str, Any]] = []
+            if action == "add":
+                if not quote_in:
+                    raise InvalidInputError("add 需提供原文引文（--quote/--source-quote）", field="quote")
+                qnorm = compact(quote_in)
+                for cur in conn.execute(
+                    "SELECT req_id,source_quote FROM v11_requirements WHERE project_id=? AND lot_id=? AND is_current=1",
+                    (scope.project_id, scope.lot_id),
+                ).fetchall():
+                    cq = compact(str(cur["source_quote"] or ""))
+                    if qnorm and cq and (qnorm == cq or qnorm in cq or cq in qnorm):
+                        raise InvalidInputError("现行条款已包含相同原文，拒绝重复新增", code="DUPLICATE_REQUIREMENT",
+                                                field="quote", details={"existing_req_id": str(cur["req_id"])})
+                loc = self._find_quote_location(conn, scope, quote_in)
+                if loc is None:
+                    raise InvalidInputError("原文中未定位到该新增条款（按原文定位失败）", code="SOURCE_QUOTE_NOT_FOUND", field="quote")
+                domain = _norm_domain(_bget("domain", "requirement_domain", "classification"), "technical")
+                level = _norm_level(_bget("level", "requirement_level", "importance_level"), quote_in)
+                title = _derive_title(quote_in, _bget("title"))
+                base = conn.execute(
+                    "SELECT * FROM v11_requirements WHERE project_id=? AND lot_id=? AND is_current=1 "
+                    "ORDER BY COALESCE(source_order,999999) DESC, req_id DESC LIMIT 1",
+                    (scope.project_id, scope.lot_id),
+                ).fetchone()
+                clause_label = str(_bget("clause_label", "section_path") or (_rget(base, "clause_label") if base is not None else "")
+                                   or loc.get("page_or_section") or "人工补录")[:200]
+                chapter_id = _bget("chapter_id") or (_rget(base, "chapter_id") if base is not None else None)
+                chapter_path = str(_bget("chapter_path") or (_rget(base, "chapter_path") if base is not None else "") or clause_label)
+                max_order = max([int(r[0] or 0) for r in conn.execute(
+                    "SELECT source_order FROM v11_requirements WHERE project_id=? AND lot_id=?", (scope.project_id, scope.lot_id)
+                ).fetchall()] or [0])
+                new_req = self._next_req_id(conn, scope)
+                after = self._insert_manual_requirement(
+                    conn, scope, actor, req_id=new_req, quote=quote_in, title=title, clause_label=clause_label,
+                    level=level, domain=domain, source_doc_id=loc["source_doc_id"], source_version=loc["version"],
+                    source_sha256=loc["sha256"], chapter_id=chapter_id, chapter_path=chapter_path,
+                    source_order=max_order + 1, base_row=base, reason=reason, action="add", after=quote_in,
+                )
+                created_ids, touched, after_snap = [new_req], [new_req], [after]
+                primary_req, primary_rev, changed_count = new_req, 1, 1
+            elif action == "split":
+                rid = str(req_id or _bget("req_id") or "").strip()
+                if not rid:
+                    raise InvalidInputError("split 需指定 --req-id", field="req_id")
+                row = conn.execute(
+                    "SELECT * FROM v11_requirements WHERE project_id=? AND lot_id=? AND req_id=? AND is_current=1",
+                    (scope.project_id, scope.lot_id, rid),
+                ).fetchone()
+                if row is None:
+                    raise NotFoundError("条款不存在", field="req_id")
+                if expected_rev is not None and int(row["revision"]) != int(expected_rev):
+                    raise StaleRevisionError("条款已更新，请刷新后重试", details={"current_revision": int(row["revision"])})
+                items = _parse_structural_items(items_raw)
+                orig_quote = str(row["source_quote"] or "")
+                orig_norm = compact(orig_quote)
+                quotes: list[str] = []
+                for idx, it in enumerate(items):
+                    q = str(it.get("quote") or it.get("source_quote") or it.get("text") or "").strip()
+                    if not q:
+                        raise InvalidInputError("split 每项须包含原文引文", field="items", details={"index": idx})
+                    qn = compact(q)
+                    if qn not in orig_norm and self._find_quote_location(conn, scope, q) is None:
+                        raise InvalidInputError("拆分项未在原条款原文中定位", code="SOURCE_QUOTE_NOT_FOUND", field="items", details={"index": idx})
+                    if qn in {compact(x) for x in quotes}:
+                        raise InvalidInputError("拆分项引文不能重复", field="items", details={"index": idx})
+                    quotes.append(q)
+                old_body = json_load(row["body_json"], {}) or {}
+                first = items[0]
+                domain = _norm_domain(first.get("domain") or first.get("requirement_domain") or _bget("domain", "requirement_domain"), str(row["requirement_domain"] or "technical"))
+                level = _norm_level(first.get("level") or first.get("requirement_level") or _bget("level", "requirement_level"), quotes[0], str(row["requirement_level"] or "normal"))
+                title = _derive_title(quotes[0], first.get("title") or _bget("title"), str(row["title"] or ""))
+                clause_label = str(first.get("clause_label") or _bget("clause_label") or row["clause_label"] or "")[:200]
+                history = list(old_body.get("manual_corrections") or [])[-49:]
+                history.append({"field": "split", "before": orig_quote[:500], "after": quotes, "reason": reason,
+                                "operator": actor.operator, "created_at": iso()})
+                new_rev = self._append_requirement_revision(
+                    conn, scope, row, domain=domain, chapter_id=_rget(row, "chapter_id"), chapter_path=_rget(row, "chapter_path"),
+                    actor=actor, extra_body={"classification": domain, "manual_corrections": history, "split_into": quotes},
+                    column_updates={"requirement_level": level, "title": title[:28], "clause_label": clause_label[:64]},
+                    source_quote=quotes[0], title=title[:28], clause_label=clause_label[:64], change_kind="modified",
+                )
+                before_snap = [self._req_snapshot(row)]
+                after_snap = [self._snapshot_by_key(conn, scope, rid, new_rev)]
+                max_order = max([int(r[0] or 0) for r in conn.execute(
+                    "SELECT source_order FROM v11_requirements WHERE project_id=? AND lot_id=?", (scope.project_id, scope.lot_id)
+                ).fetchall()] or [0])
+                for offset, it in enumerate(items[1:], start=2):
+                    q = quotes[offset - 1]
+                    dom_i = _norm_domain(it.get("domain") or it.get("requirement_domain") or domain, domain)
+                    lvl_i = _norm_level(it.get("level") or it.get("requirement_level"), q, level)
+                    title_i = _derive_title(q, it.get("title"), str(row["title"] or ""))
+                    clause_i = str(it.get("clause_label") or clause_label)[:200]
+                    nid = self._next_req_id(conn, scope)
+                    snap_i = self._insert_manual_requirement(
+                        conn, scope, actor, req_id=nid, quote=q, title=title_i, clause_label=clause_i, level=lvl_i,
+                        domain=dom_i, source_doc_id=str(row["source_doc_id"]), source_version=int(row["source_version"]),
+                        source_sha256=str(row["source_sha256"]), chapter_id=_rget(row, "chapter_id"),
+                        chapter_path=_rget(row, "chapter_path"), source_order=max_order + offset, base_row=row,
+                        reason=reason, action="split", before=orig_quote[:500], after=q,
+                    )
+                    created_ids.append(nid)
+                    after_snap.append(snap_i)
+                touched = [rid, *created_ids]
+                primary_req, primary_rev, changed_count = rid, new_rev, len(items)
+            else:
+                raw_ids = _bget("req_ids")
+                if isinstance(raw_ids, str):
+                    ids = [x.strip() for x in re.split(r"[,，;；\s]+", raw_ids) if x.strip()]
+                elif isinstance(raw_ids, list):
+                    ids = [str(x).strip() for x in raw_ids if str(x).strip()]
+                else:
+                    ids = []
+                if not ids and req_id:
+                    ids = [x.strip() for x in re.split(r"[,，;；\s]+", str(req_id)) if x.strip()]
+                ids = list(dict.fromkeys(ids))
+                if len(ids) < 2:
+                    raise InvalidInputError("merge 至少需要 2 条现行条款（--req-id 逗号分隔或 --req-ids）", field="req_ids")
+                rows = []
+                for rid in ids:
+                    r = conn.execute(
+                        "SELECT * FROM v11_requirements WHERE project_id=? AND lot_id=? AND req_id=? AND is_current=1",
+                        (scope.project_id, scope.lot_id, rid),
+                    ).fetchone()
+                    if r is None:
+                        raise NotFoundError("条款不存在", field="req_ids", details={"req_id": rid})
+                    rows.append(r)
+                rows.sort(key=lambda r: (int(_rget(r, "source_order", 999999) or 999999), str(r["req_id"])))
+                primary = rows[0]
+                primary_req = str(primary["req_id"])
+                if expected_rev is not None and str(primary_req) == str(req_id) and int(primary["revision"]) != int(expected_rev):
+                    raise StaleRevisionError("条款已更新，请刷新后重试", details={"current_revision": int(primary["revision"])})
+                orig_quotes = [str(r["source_quote"] or "") for r in rows]
+                merged_quote = quote_in or "\n".join(dict.fromkeys(q for q in orig_quotes if q))
+                mnorm = compact(merged_quote)
+                if not mnorm:
+                    raise InvalidInputError("merge 合并后原文引文不能为空", field="quote")
+                for q in orig_quotes:
+                    qn = compact(q)
+                    if qn and qn not in mnorm:
+                        raise InvalidInputError("合并引文必须包含各原条款原文，不得编造", code="SOURCE_QUOTE_NOT_FOUND", field="quote")
+                domains = {str(r["requirement_domain"] or "technical") for r in rows}
+                domain_in = _bget("domain", "requirement_domain", "classification")
+                if domain_in is not None and str(domain_in).strip():
+                    domain = _norm_domain(domain_in, str(primary["requirement_domain"] or "technical"))
+                elif len(domains) > 1:
+                    raise InvalidInputError("合并条款跨技术/商务域，请显式指定 --domain 或分域合并", code="MERGE_DOMAIN_CONFLICT", field="domain")
+                else:
+                    domain = next(iter(domains))
+                level = _norm_level(_bget("level", "requirement_level"), merged_quote, str(primary["requirement_level"] or "normal"))
+                title = _derive_title(merged_quote, _bget("title"), str(primary["title"] or ""))
+                clause_label = str(_bget("clause_label", "section_path") or primary["clause_label"] or "")[:200]
+                old_body = json_load(primary["body_json"], {}) or {}
+                history = list(old_body.get("manual_corrections") or [])[-49:]
+                history.append({"field": "merge", "before": orig_quotes, "after": merged_quote[:500], "reason": reason,
+                                "operator": actor.operator, "created_at": iso(), "merged_req_ids": ids})
+                new_rev = self._append_requirement_revision(
+                    conn, scope, primary, domain=domain, chapter_id=_rget(primary, "chapter_id"),
+                    chapter_path=_rget(primary, "chapter_path"), actor=actor,
+                    extra_body={"classification": domain, "manual_corrections": history, "merged_from": ids},
+                    column_updates={"requirement_level": level, "title": title[:28], "clause_label": clause_label[:64]},
+                    source_quote=merged_quote, title=title[:28], clause_label=clause_label[:64], change_kind="modified",
+                )
+                for r in rows[1:]:
+                    rid = str(r["req_id"])
+                    conn.execute(
+                        "UPDATE v11_requirements SET is_current=0 WHERE project_id=? AND lot_id=? AND req_id=?",
+                        (scope.project_id, scope.lot_id, rid),
+                    )
+                    removed_ids.append(rid)
+                before_snap = [self._req_snapshot(r) for r in rows]
+                after_snap = [self._snapshot_by_key(conn, scope, primary_req, new_rev)]
+                touched = ids
+                primary_rev, changed_count = new_rev, len(ids)
+            self._sync_vendor_assignments(conn, scope)
+            self._sync_deviation_requirements(conn, scope, actor)
+            self._mark_deviation_stale(conn, scope)
+            baseline = self.repo.bump(conn, scope, "baseline_revision")
+            _rollover_open_warnings(conn, scope, before_rev, int(baseline))
+            cur_dev = int(self.repo.state(conn, scope)["deviation_revision"])
+            deviation_revision = cur_dev if cur_dev != dev_before else self.repo.bump(conn, scope, "deviation_revision")
+            affected_ids, stale_count = self._deviation_stats_for(conn, scope, touched)
+            if stale_count > 0:
+                warnings.append({"code": "DEVIATION_RECHECK_REQUIRED", "severity": "warning",
+                                 "message": "已纠正招标条款结构，关联偏离行已标记待同步，请重新确认范围并核验应答后再导出"})
+            non_empty_after = self._non_empty_deviation_responses(conn, scope)
+            answers_written = max(0, non_empty_after - non_empty_before)
+            from core.services.workbench.deviation import confirmation as cfm
+            snap = cfm._snapshot(conn, scope)
+            scope_rec = cfm._load_active(conn, scope, cfm.SCOPE_KIND)
+            dev_rec = cfm._load_active(conn, scope, cfm.DEVIATION_KIND)
+            scope_status = cfm._status(scope_rec, *snap, cfm.SCOPE_KIND)
+            dev_status = cfm._status(dev_rec, *snap, cfm.DEVIATION_KIND)
+            downstream = {
+                "scope_confirmation": {"status": scope_status["status"], "valid": scope_status["valid"], "reason": scope_status["reason"]},
+                "deviation_confirmation": {"status": dev_status["status"], "valid": dev_status["valid"], "reason": dev_status["reason"]},
+                "deviation_rows": {"affected_row_ids": affected_ids, "stale_count": stale_count,
+                                   "zero_answer_preserved": answers_written == 0, "answers_written": answers_written},
+                "outline": "stale_requires_regeneration", "draft": "stale_requires_regeneration",
+            }
+            result = {
+                "action": action, "req_id": primary_req, "field": action,
+                "before": before_snap, "after": after_snap,
+                "diff": {"action": action, "before": before_snap, "after": after_snap,
+                         "added": created_ids, "removed": removed_ids,
+                         "changed": [str(x.get("req_id")) for x in after_snap if x.get("req_id")]},
+                "created_req_ids": created_ids, "added_req_ids": created_ids, "removed_req_ids": removed_ids,
+                "merged_req_ids": touched if action == "merge" else [],
+                "revision": int(primary_rev),
+                _QUOTE_KEY: True,
+                "affected_deviation_rows": len(affected_ids), "affected_deviation_row_ids": affected_ids,
+                "stale_count": stale_count, "warnings": warnings, "reason": reason,
+                "baseline_revision": int(baseline), "deviation_revision": int(deviation_revision),
+                "updated_requirements": int(changed_count), "updated_deviation_rows": len(affected_ids),
+                "locked_deviation_rows": [],
+                "invalidated_downstream": ["scope_confirmation", "deviation_confirmation", "deviation_rows", "outline", "draft"],
+                "downstream_invalidation": downstream,
+                "scope_confirmation_valid": bool(scope_status["valid"]),
+                "scope_confirmation_status": scope_status["status"],
+                "scope_confirmation_reopened": bool(scope_status.get("reopened_scope")),
+                "deviation_confirmation_valid": bool(dev_status["valid"]),
+                "deviation_confirmation_status": dev_status["status"],
+                "zero_answer_preserved": answers_written == 0,
+                "answers_written": answers_written,
+            }
+            self.repo.remember(conn, scope, actor, "tender.requirement", op_key, request, result)
+            return result
+
     def patch_requirement(self, scope: Scope, actor: ActorContext, req_id: str, body) -> dict[str, Any]:
         self._require_human_mutation(scope, actor)
 
-        def _bget(name: str, default: Any = None) -> Any:
-            return body.get(name, default) if isinstance(body, Mapping) else getattr(body, name, default)
+        def _bget(*names: str, default: Any = None) -> Any:
+            for name in names:
+                val = body.get(name) if isinstance(body, Mapping) else getattr(body, name, None)
+                if val is not None:
+                    return val
+            return default
+
+        raw_action = str(_bget("action", "op", "operation") or "modify").strip().lower()
+        action = _ACTION_ALIAS.get(raw_action)
+        if action is None:
+            raise InvalidInputError("action 仅支持 modify/add/split/merge", field="action")
+        if action in _STRUCTURAL_ACTIONS:
+            return self._patch_requirement_structural(scope, actor, req_id, body, action, _bget)
 
         raw_field = _bget("field")
         field_in = raw_field if raw_field is not None else "requirement_domain"

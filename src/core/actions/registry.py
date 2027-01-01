@@ -589,6 +589,7 @@ AGENT_LOCAL_CLI_PATHS: frozenset[tuple[str, ...]] = frozenset({
     ("tender", "intake"), ("tender", "list"), ("tender", "verify"), ("tender", "view"),
     ("tender", "confirm-scope"), ("tender", "timeline"), ("tender", "warnings"),
     ("tender", "addendum-show"), ("tender", "addendum-apply"),
+    ("tender", "patch"), ("tender", "compare-external"),
     ("deviation", "template-show"), ("deviation", "export-xlsx"), ("deviation", "frame"), ("deviation", "list"),
     ("deviation", "confirm"), ("deviation", "update"),
     ("deviation", "sync-vendors"), ("deviation", "import-edited"), ("deviation", "verify"), ("draft", "p2p"),
@@ -599,7 +600,7 @@ AGENT_LOCAL_CLI_PATHS: frozenset[tuple[str, ...]] = frozenset({
     ("review", "scoped-audit"), ("review", "diff"), ("review", "blind"), ("review", "recheck"),
     ("vendors", "audit-batch"), ("vendors", "list"), ("vendors", "reconcile"), ("vendors", "verify-report"),
     ("vendors", "create"), ("vendors", "assign"), ("vendors", "register-return"), ("vendors", "export-pack"),
-    ("vendors", "export-tracker"), ("vendors", "verify"),
+    ("vendors", "export-tracker"), ("vendors", "verify"), ("vendors", "fill-letters"),
     ("workbench", "dashboard"), ("workbench", "get"), ("workbench", "task"),
 })
 

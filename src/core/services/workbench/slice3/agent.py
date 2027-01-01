@@ -88,7 +88,7 @@ def _ed(conn: Any, scope: Scope, mid: str) -> dict[str, Any] | None:
     return None if r is None else {"revision": int(r["revision"]), "blocks": json_load(r["blocks_json"], []) or [], "body_links": json_load(r["body_links_json"], []) or [], "inline": json_load(r["inline_placeholders_json"], []) or [], "locked": [str(x) for x in (json_load(r["human_locked_blocks_json"], []) or [])]}
 def _ev(conn: Any, scope: Scope, rids: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     by_id, by_req = _ev_pool(conn, scope)
-    evs = [by_id[eid] for rid in rids for eid in sorted(by_req.get(rid) or [], key=lambda e: e["evidence_id"]) if eid in by_id]
+    evs = [by_id[str(ev.get("evidence_id") or "")] for rid in rids for ev in sorted(by_req.get(rid) or [], key=lambda e: str(e.get("evidence_id") or "")) if str(ev.get("evidence_id") or "") in by_id]
     rows = conn.execute("SELECT c.row_id,c.readiness,d.req_id,d.response_text,d.body_json FROM deviation_current c JOIN deviation_rows_v11 d ON d.project_id=c.project_id AND d.lot_id=c.lot_id AND d.row_id=c.row_id AND d.revision=c.current_revision WHERE c.project_id=? AND c.lot_id=? AND c.is_deleted=0 ORDER BY c.display_order", (scope.project_id, scope.lot_id)).fetchall()
     devs = [{"row_id": str(r["row_id"]), "req_id": str(r["req_id"]), "response_text": str(r["response_text"] or ""), "readiness_color": (rc := str((json_load(r["body_json"], {}) or {}).get("readiness_color") or r["readiness"] or "")), "evidence_status": "missing_must_mark_gap" if rc == "red_gap" else ("available" if rc in {"black_ready", "yellow_partial"} else rc or "unknown")} for r in rows if str(r["req_id"] or "") in set(rids)]
     return evs, devs

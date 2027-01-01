@@ -86,6 +86,7 @@ tw --root ./ws --json --engine agent deviation export-xlsx -p PRJ-X -l LOT-01 --
 
 ## 7. 显式 `--engine api` 与排错红线
 
-- `tender ingest`、`tender extract-chapter`、`tender resume`、`tender patch`、`tender compare-external` 等未列零 API 白名单的命令，在 agent 模式返回 `AGENT_COMMAND_UNSUPPORTED`（退出码 2）并附指引，绝不偷跑。仅当用户明确要求模型批跑时加 `--engine api`（如 `tw --root ./ws --json --engine api tender ingest -p PRJ-X -l LOT-01 --file ./招标文件.docx --kind procurement --wait`）。
+- `tender ingest`、`tender extract-chapter`、`tender resume` 等未列零 API 白名单的命令，在 agent 模式返回 `AGENT_COMMAND_UNSUPPORTED`（退出码 2）并附指引，绝不偷跑。仅当用户明确要求模型批跑时加 `--engine api`（如 `tw --root ./ws --json --engine api tender ingest -p PRJ-X -l LOT-01 --file ./招标文件.docx --kind procurement --wait`）。
+- 条款人工纠正 `tender patch`（`--action modify` 改字段；`add` 用 `--quote` 按原文定位补漏项；`split` 用 `--req-id` + `--items-json`；`merge` 用逗号分隔 `--req-id` + `--quote`）与离线查证 `tender compare-external`（只读本地 JSON 事实包，不联网）均可在默认 agent 模式本地执行；结构动作返回 `diff`、失效下游与 `answers_written=0`，须重确认后才可写偏离应答。
 - 退出码：`2` 参数/契约/漏片或过期；`3` 需自然人确认；`4` 内部/任务异常；`5`/`6` 质量门禁告警或冲突待核（查 `anomalies`、`coverage_summary`、`warnings`），不要盲目重跑。
 - 红线：禁止伪造引文/锚点、改动 `01_originals/`、跨标包复用 `run`、未读页冒充已读、未确认补遗改基线。

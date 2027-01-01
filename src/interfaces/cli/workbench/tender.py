@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -246,26 +247,102 @@ def _server_patch_requirement(rt, scope, req_id: str, field_name: str, norm_valu
 def tender_patch(
     project: str | None = typer.Option(None, "--project", "-p"),
     lot: str | None = typer.Option(None, "--lot", "-l"),
-    req_id: str = typer.Option(..., "--req-id"),
-    field: str = typer.Option(..., "--field"),
-    value: str = typer.Option(..., "--value"),
+    req_id: str | None = typer.Option(None, "--req-id", help="条款编号；merge 可用逗号分隔多个"),
+    field: str | None = typer.Option(None, "--field"),
+    value: str | None = typer.Option(None, "--value"),
     reason: str = typer.Option(..., "--reason"),
+    action: str = typer.Option("modify", "--action", "--op", help="modify/add/split/merge"),
+    quote: str | None = typer.Option(None, "--quote", "--source-quote", help="原文引文（add 必填；split/merge 可选）"),
+    title: str | None = typer.Option(None, "--title"),
+    domain: str | None = typer.Option(None, "--domain"),
+    level: str | None = typer.Option(None, "--level"),
+    clause_label: str | None = typer.Option(None, "--clause-label"),
+    items_json: str | None = typer.Option(None, "--items-json", help="split 多条目 JSON 数组（或 @文件路径）"),
+    input_file: Path | None = typer.Option(None, "--input", "--file", help="结构动作 JSON 规格文件（可选）"),
     expected_baseline_revision: int | None = typer.Option(None, "--expected-baseline-revision"),
     expected_revision: int | None = typer.Option(None, "--expected-revision"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     del json_output
-    from core.services.workbench.tender.view_and_patch import normalize_requirement_patch
-    field_name, norm_value, clean_reason = normalize_requirement_patch(field, value, reason)
+    from core.services.workbench.tender.view_and_patch import _ACTION_ALIAS, normalize_requirement_patch
+    action_norm = _ACTION_ALIAS.get(str(action or "modify").strip().lower(), str(action or "modify").strip().lower())
+    if action_norm not in {"modify", "add", "split", "merge"}:
+        raise CliError("--action 仅支持 modify/add/split/merge", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+    spec: dict[str, Any] = {}
+    if input_file is not None:
+        fp = input_file.expanduser()
+        if fp.is_symlink() or not fp.is_file():
+            raise CliError("--input 规格文件不存在或为符号链接", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+        try:
+            loaded = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise CliError("--input 规格文件不是合法 JSON", code="INVALID_INPUT", exit_code=EXIT_INPUT) from exc
+        if not isinstance(loaded, dict):
+            raise CliError("--input 规格文件顶层须为对象", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+        spec = loaded
+    items: Any = spec.get("items", spec.get("values"))
+    if items_json:
+        raw_items = items_json.strip()
+        candidate = Path(raw_items[1:] if raw_items.startswith("@") else raw_items).expanduser()
+        if raw_items.startswith("@") or (not raw_items.startswith("[") and candidate.is_file()):
+            try:
+                items = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise CliError("--items-json 文件不是合法 JSON", code="INVALID_INPUT", exit_code=EXIT_INPUT) from exc
+        else:
+            try:
+                items = json.loads(raw_items)
+            except ValueError as exc:
+                raise CliError("--items-json 不是合法 JSON", code="INVALID_INPUT", exit_code=EXIT_INPUT) from exc
+    req_ids: list[str] = []
+    raw_ids = spec.get("req_ids") if isinstance(spec.get("req_ids"), list) else None
+    if raw_ids:
+        req_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
+    elif req_id:
+        req_ids = [x.strip() for x in re.split(r"[,，;；\s]+", req_id) if x.strip()]
+    quote_val = quote if quote is not None else spec.get("source_quote", spec.get("quote"))
+    domain_val = domain if domain is not None else spec.get("domain", spec.get("requirement_domain"))
+    level_val = level if level is not None else spec.get("level", spec.get("requirement_level"))
+    title_val = title if title is not None else spec.get("title")
+    clause_val = clause_label if clause_label is not None else spec.get("clause_label")
     rt = _rt()
     rt.project_id, rt.lot_id = project, lot
     scope = rt.scope()
+    if action_norm == "modify":
+        if not req_id or len(req_ids) != 1:
+            raise CliError("modify 需提供单个 --req-id", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+        field_name, norm_value, clean_reason = normalize_requirement_patch(field, value, reason)
+        if rt.server:
+            payload = _server_patch_requirement(rt, scope, req_id, field_name, norm_value, clean_reason, expected_baseline_revision, expected_revision)
+        else:
+            body = TenderFieldPatchBody(field=field_name, value=norm_value, reason=clean_reason, operation_key=rt.operation_key(),
+                                        expected_baseline_revision=expected_baseline_revision, expected_revision=expected_revision,
+                                        action="modify")
+            payload = rt.local().workbench.patch_tender_requirement(scope, rt.actor(), req_id, body)
+        _emit_payload(payload)
+        return
     if rt.server:
-        payload = _server_patch_requirement(rt, scope, req_id, field_name, norm_value, clean_reason, expected_baseline_revision, expected_revision)
-    else:
-        body = TenderFieldPatchBody(field=field_name, value=norm_value, reason=clean_reason, operation_key=rt.operation_key(),
-                                    expected_baseline_revision=expected_baseline_revision, expected_revision=expected_revision)
-        payload = rt.local().workbench.patch_tender_requirement(scope, rt.actor(), req_id, body)
+        raise CliError("结构纠正（add/split/merge）仅支持 --root 本地模式", code="STRUCTURAL_PATCH_ROOT_ONLY", exit_code=EXIT_INPUT)
+    clean_reason = str(reason or "").strip()
+    if not clean_reason or len(clean_reason) > 500:
+        raise CliError("人工纠正原因 --reason 不能为空且不超过 500 字", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+    if action_norm == "split" and len(req_ids) != 1:
+        raise CliError("split 需提供单个 --req-id", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+    if action_norm == "merge" and len(req_ids) < 2:
+        raise CliError("merge 需提供至少 2 个 --req-id（逗号分隔）或 --req-ids", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+    if action_norm == "add" and not str(quote_val or "").strip():
+        raise CliError("add 需提供 --quote/--source-quote 原文引文", code="INVALID_INPUT", exit_code=EXIT_INPUT)
+    body = TenderFieldPatchBody(
+        reason=clean_reason, operation_key=rt.operation_key(),
+        expected_baseline_revision=expected_baseline_revision, expected_revision=expected_revision,
+        action=action_norm, source_quote=str(quote_val) if quote_val is not None else None,
+        items=items if isinstance(items, list) else None, req_ids=req_ids if len(req_ids) > 1 else None,
+        title=str(title_val) if title_val is not None else None,
+        domain=str(domain_val) if domain_val is not None else None,
+        level=str(level_val) if level_val is not None else None,
+        clause_label=str(clause_val) if clause_val is not None else None,
+    )
+    payload = rt.local().workbench.patch_tender_requirement(scope, rt.actor(), req_ids[0] if req_ids else "", body)
     _emit_payload(payload)
 
 

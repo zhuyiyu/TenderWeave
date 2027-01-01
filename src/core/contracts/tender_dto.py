@@ -21,14 +21,22 @@ from core.models import Id
 
 
 class TenderFieldPatchBody(WorkbenchModel):
-    """Human correction request for one tender requirement field."""
+    """Human correction request for one tender requirement field or structure action."""
 
-    field: str = Field(min_length=1, max_length=64)
-    value: Any
+    field: str | None = Field(default=None, min_length=1, max_length=64)
+    value: Any = None
     reason: str = Field(min_length=1, max_length=500)
     operation_key: Id | None = None
     expected_baseline_revision: int | None = Field(default=None, ge=0)
     expected_revision: int | None = Field(default=None, ge=1)
+    action: str | None = Field(default=None, max_length=16)
+    source_quote: str | None = Field(default=None, max_length=4000)
+    items: list[Any] | None = None
+    req_ids: list[str] | None = None
+    title: str | None = Field(default=None, max_length=200)
+    domain: str | None = Field(default=None, max_length=32)
+    level: str | None = Field(default=None, max_length=32)
+    clause_label: str | None = Field(default=None, max_length=200)
 
 
 __all__ = [

@@ -446,7 +446,7 @@ def _phase1_spec(action_id: str, title: str, cli_path: tuple[str, ...], *, read_
                  sensitive_fields: tuple[str, ...] = (), description: str | None = None) -> ActionSpec:
     return _spec(action_id, title, capability, None, None, cli_path, description=description,
                  requires_human=requires_confirmation, read_only=read_only, cli_only=True,
-                 sensitive_fields=sensitive_fields, catalog="phase1")
+                 sensitive_fields=sensitive_fields, catalog="phase1", supported_engines=("agent", "api"))
 
 
 PHASE1_ACTION_SPECS: list[ActionSpec] = [
@@ -457,7 +457,7 @@ PHASE1_ACTION_SPECS: list[ActionSpec] = [
     _phase1_spec("tender.patch", "招标条款人工纠正", ("tender", "patch"), read_only=False,
                  capability="tender.mutate", requires_confirmation=True,
                  sensitive_fields=("source_quote", "value", "reason")),
-    _phase1_spec("tender.compare_external", "外部查证事实对照", (), read_only=False,
+    _phase1_spec("tender.compare_external", "外部查证事实对照", ("tender", "compare-external"), read_only=False,
                  capability="tender.mutate", sensitive_fields=("facts", "quote", "url"),
                  description="一期离线外部事实对照（仅本地 CLI，不联网；--dry-run 零落账）"),
     _phase1_spec("vendors.reconcile", "三方对照只查不改", ("vendors", "reconcile"), read_only=True,

@@ -268,6 +268,87 @@ def _opt_source(domain: WorkDomain, conn: Any, paths: Any, scope: Scope, file: P
         return "scope-snapshot.txt", b"", None
     return _load_source(conn, paths, scope, file, source_doc_id, kind=kind)
 
+_TEXT_KEYS = ("text", "raw_text", "quote", "source_quote", "requirement_text", "requirement", "answer_text", "effective_answer",
+              "question", "instruction", "response_text", "actual", "model", "title", "issue", "fix", "evidence", "summary", "message", "body")
+_NESTED_KEYS = ("reqs", "sources", "blocks", "before", "after_blocks", "gaps", "answered_gaps", "prev_findings", "tender_basis",
+                "tender_sources", "snap", "existing", "targets", "unresolved_gaps", "scoring", "evs", "facts", "devs")
+
+def _chunk_texts(value: Any, depth: int = 0, seen: set[int] | None = None) -> list[str]:
+    """Safely collect body text from any domain chunk shape without assuming top-level text."""
+    if depth > 8:
+        return []
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if value is None or isinstance(value, (int, float, bool)):
+        return []
+    seen = set() if seen is None else seen
+    if isinstance(value, (list, tuple)):
+        return [t for item in value for t in _chunk_texts(item, depth + 1, seen)]
+    if not isinstance(value, dict) or id(value) in seen:
+        return []
+    seen.add(id(value))
+    out: list[str] = []
+    for key in _TEXT_KEYS:
+        val = value.get(key)
+        if isinstance(val, str) and val.strip():
+            out.append(val)
+    for key in _NESTED_KEYS:
+        if key in value:
+            out.extend(_chunk_texts(value[key], depth + 1, seen))
+    for key, val in value.items():
+        if key in _TEXT_KEYS or key in _NESTED_KEYS:
+            continue
+        if isinstance(val, (dict, list, tuple)):
+            out.extend(_chunk_texts(val, depth + 1, seen))
+    return out
+
+def _as_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+def _chunk_targets(chunk: list[Any]) -> int:
+    total = 0
+    for item in chunk:
+        if isinstance(item, dict):
+            if isinstance(item.get("targets"), list):
+                total += len(item["targets"])
+            elif isinstance(item.get("snap"), dict) and isinstance(item["snap"].get("block_ids"), list):
+                total += max(1, len(item["snap"]["block_ids"]))
+            else:
+                total += 1
+        else:
+            total += 1
+    return total
+
+def _chunk_budget(chunk: list[Any]) -> tuple[int, int]:
+    """Estimate page and image budgets from domain fields without touching files or DB."""
+    pages = images = 0
+    for item in chunk:
+        if not isinstance(item, dict):
+            continue
+        bm = item.get("bid_meta") if isinstance(item.get("bid_meta"), dict) else {}
+        vc = item.get("visual_coverage") if isinstance(item.get("visual_coverage"), dict) else {}
+        images += max(_as_int(bm.get("image_count")), _as_int(vc.get("images_total")))
+        p0, p1 = _as_int(item.get("page_start")), _as_int(item.get("page_end"))
+        if p1:
+            pages += max(1, p1 - (p0 or p1) + 1)
+        elif _as_int(item.get("page")):
+            pages += 1
+        for key in ("targets", "sources"):
+            rows = item.get(key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict):
+                    rp0, rp1 = _as_int(row.get("page_start")), _as_int(row.get("page_end")) or _as_int(row.get("page"))
+                    if rp1:
+                        pages += max(1, rp1 - (rp0 or rp1) + 1)
+    return pages, images
+
 def prepare_work(projects_root: Path, scope: Scope, actor: ActorContext, *, engine: str, kind: str | None = None, run: str | None = None, part: str | None = None,
                  file: Path | None = None, source_doc_id: str | None = None, parts_count: int | None = None, units_per_part: int | None = None,
                  idempotency_key: str | None = None, dry_run: bool = False, supplement_run: str | None = None) -> dict[str, Any]:
@@ -299,9 +380,16 @@ def prepare_work(projects_root: Path, scope: Scope, actor: ActorContext, *, engi
             else:
                 chunks, info = _split_units(_parse_units(fn, data), parts_count, units_per_part), {}
             pref = ref or {"source_doc_id": "<prepare 时分配>", "version": 1, "sha256": hashlib.sha256(data).hexdigest(), "origin_label": fn}
+            planned_parts = []
+            for i, c in enumerate(chunks):
+                pages, images = _chunk_budget(c)
+                planned_parts.append({"part": f"P{i + 1}", "unit_count": len(c), "chars": sum(len(t) for t in _chunk_texts(c)),
+                                      "target_count": _chunk_targets(c), "page_budget": pages, "image_budget": images})
             out = {"ok": True, "dry_run": True, "engine": engine, "action": "work.prepare", "kind": kind, "work_state": "planned", "would_write": False,
                    "total_parts": len(chunks), "total_units": sum(len(c) for c in chunks), "baseline_revision": _baseline(conn, scope), "source_ref": pref,
-                   "planned_parts": [{"part": f"P{i + 1}", "unit_count": len(c), "chars": sum(len(u["text"]) for u in c)} for i, c in enumerate(chunks)],
+                   "planned_parts": planned_parts,
+                   "total_chars": sum(p["chars"] for p in planned_parts), "total_targets": sum(p["target_count"] for p in planned_parts),
+                   "total_page_budget": sum(p["page_budget"] for p in planned_parts), "total_image_budget": sum(p["image_budget"] for p in planned_parts),
                    "side_effects": dict(_NO_SIDE), "message": "预演完成：未写入数据库、未落盘任务包或收据、未调用模型"}
             out.update(info.get("plan_extra") or {})
             return out
