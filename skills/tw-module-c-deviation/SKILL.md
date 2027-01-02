@@ -27,6 +27,7 @@ description: "C 技术、商务偏离表与点对点应答：四项合并确认�
 - 开始起草前一次合问缺项（已答项不重复追问）：原格式 `--template-mode`（`reuse_original`/`supply_template`/`rebuild`）、表种 `--table-kind`（`technical`/`commercial`/`both`/`unified`）、范围 `--scope`（`all` 或逗号分隔条款/章节范围）、口径 `--caliber`（`zero_deviation_draft` 按无偏离底稿起草 / `actual_fill` 按实际填写）。
 - `reuse_original` 仅限已识别原表模板（先 `template-show`）；未识别用 `supply_template`/`rebuild`。空有效条款基线不可确认 `scope=all`。；未完成四项确认、确认过期（基线/条款版本变化）、空依据或请求超出确认范围时，`deviation.rows` 的 `work prepare`/`apply`/`finish` 一律报 `CONFIRMATION_REQUIRED`（**退出码 3**，含 `four_items`/`confirmation_preview` 与重开范围）且**零写答**；必须补做确认，禁止绕过或伪造确认人（拒绝空确认人或 `agent/llm/auto`，确认显示名可写“张工”，绑定受信 `operator`）。
 - 可选预建空底稿框：`tw --root ./projects --json deviation frame -p PRJ-X -l LOT-01 --kind all`（0 行返回 `quality_gate=warn`）；`deviation.rows` 也能直接为未建框的在范围条款建行，不强制先 `frame`。
+- **工作稿不因模板/具名卡住**：当用户已确认条款清单与应答口径并要求生成偏离表工作稿（`--profile working`）时，若招标文件未提供专用偏离表模板或用户未提供具名确认人，应**直接按内置标准工作稿格式写入应答并导出工作稿**（`--template-mode rebuild`；确认人可记为“用户确认（待正式签批）”，在交付回复中顺带提示如需套用专用模板可后续补传），严禁为了追问模板格式或具名确认人而卡住不交付工作稿；仅正式交标稿（`--profile formal`）才必须要求具名签批且全项核验无红字。
 
 ```bash
 tw --root ./projects --json deviation template-show -p PRJ-X -l LOT-01 --domain technical
