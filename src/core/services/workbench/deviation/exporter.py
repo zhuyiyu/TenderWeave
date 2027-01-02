@@ -475,7 +475,8 @@ class _DeviationExportMixin(_DeviationBase):
         first = load_workbook(
             io.BytesIO(
                 cls.export_xlsx(technical, profile=profile, columns_mode=columns_mode, template_spec=template_spec)
-            )
+            ),
+            rich_text=True,
         )
         cast(Any, first.active).title = "技术偏离表"
         if "★▲佐证核对清单" in first.sheetnames:
@@ -483,16 +484,23 @@ class _DeviationExportMixin(_DeviationBase):
         _second_book = load_workbook(
             io.BytesIO(
                 cls.export_xlsx(commercial, profile=profile, columns_mode=columns_mode, template_spec=template_spec)
-            )
+            ),
+            rich_text=True,
         )
         if "★▲佐证核对清单" in _second_book.sheetnames:
             _second_book.remove(_second_book["★▲佐证核对清单"])
         second = cast(Any, _second_book.active)
+        from openpyxl.cell.rich_text import CellRichText
+
         target = first.create_sheet("商务偏离表")
         for row in second.iter_rows():
             for cell in row:
                 target_cell = target.cell(row=cell.row, column=cell.column)
-                target_cell.value = cell.value
+                if isinstance(cell.value, CellRichText):
+                    # rich_text=True load keeps TextBlock/InlineFont runs; clone them so red/black spans survive copy.
+                    target_cell.value = CellRichText(*cell.value)
+                else:
+                    target_cell.value = cell.value
                 target_cell.data_type = cell.data_type
                 target_cell.quotePrefix = bool(cell.quotePrefix)
                 target_cell.number_format = "@" if cell.quotePrefix else cell.number_format

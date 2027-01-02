@@ -70,6 +70,7 @@ tw --root ./projects --json deviation verify -p PRJ-X -l LOT-01 --file ./偏离�
 ```
 
 - `export-xlsx` 支持 `--domain technical|commercial|both|all`（默认 `technical`；`both`/`all` 导双 Sheet 工作稿；`profile=formal` 遇红行/未填结论被拦截）。工作稿含偏离主表与佐证核对清单，实证黑字、缺证红字与 `readiness_color` 对应，导出后回读核对行数与颜色。
+- **彩页与规格书核验兜底**：核验 PDF 彩页/规格书若遇 OCR 提示或常规读取失败，必须先尝试本地文字层提取（`pdftotext` / PyMuPDF）或转图片逐页看图，严禁把有文字层的彩页当成无法读取的扫描件；每项参数须分清 **已载明 / 部分支持 / 待补 / 未读成功**，只有已载明或已核实的参数才可标黑，未读成功不得当作缺证或已证。
 - `import-edited` 只上锁本次变动行（保留 `evidence_ids` 与原文匹配，容忍导出格式标记/空白差异），按变动条款 `req_ids` 校验四项确认范围（越界/未确认退出 3），不清锁或覆盖无关行。
 
 ### 4. 原厂偏离表差异 `deviation.vendor_diff`（只出建议，不替代手改导入）

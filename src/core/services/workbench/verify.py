@@ -192,7 +192,7 @@ def validate_ooxml_artifact(path: Path, *, allow_proc_fd: bool = False) -> tuple
             if suffix == ".xlsx":
                 from openpyxl import load_workbook
 
-                workbook = load_workbook(target, read_only=True, data_only=False)
+                workbook = load_workbook(target, read_only=True, data_only=False, rich_text=True)
                 list(workbook.worksheets)
                 workbook.close()
             elif suffix in {".docx", ".docm"}:
@@ -700,6 +700,193 @@ def _standard_main_template() -> dict[str, Any]:
     return standard_main_template()
 
 
+_RED_READINESS = {"red_pending", "needs_vendor_confirm"}
+
+
+def _is_red_color(color: Any) -> bool:
+    rgb = str(getattr(color, "rgb", color) or "").strip().upper()
+    return bool(rgb) and rgb.endswith("FF0000")
+
+
+def _cell_red_segments(value: Any, cell_font: Any) -> list[str]:
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+
+    base_red = _is_red_color(getattr(cell_font, "color", None))
+    if isinstance(value, CellRichText):
+        segments: list[str] = []
+        for part in value:
+            text = str(getattr(part, "text", part) or "")
+            if not text:
+                continue
+            if isinstance(part, TextBlock):
+                run_color = getattr(getattr(part, "font", None), "color", None)
+                is_red = _is_red_color(run_color) if run_color is not None else base_red
+            else:
+                is_red = base_red
+            if is_red:
+                segments.append(text)
+        return segments
+    return [str(value or "")] if base_red else []
+
+
+def _expected_red_segments(
+    body: Mapping[str, Any], readiness: str, response_text: str, raw_spans: Any = None
+) -> tuple[list[str], bool]:
+    spans = body.get("rich_spans")
+    if not isinstance(spans, list) or not spans:
+        spans = raw_spans if isinstance(raw_spans, list) else []
+    red_segments = [
+        str(span.get("text") or "")
+        for span in spans
+        if isinstance(span, Mapping)
+        and str(span.get("color") or "").lower() == "red"
+        and str(span.get("text") or "").strip()
+    ]
+    has_black = any(
+        isinstance(span, Mapping)
+        and str(span.get("color") or "").lower() != "red"
+        and str(span.get("text") or "").strip()
+        for span in spans
+    )
+    pending = str(readiness or "") in _RED_READINESS or str(body.get("readiness_color") or "") in _RED_READINESS
+    if pending and not red_segments:
+        text = str(response_text or "").strip()
+        if text:
+            red_segments = [text]
+    return red_segments, bool(red_segments and has_black)
+
+
+def _norm_color_text(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value or ""))
+
+
+def _match_ledger_row(
+    cell_value: str, ledger: list[dict[str, Any]], used: set[str], position: int
+) -> dict[str, Any] | None:
+    norm = _norm_color_text(cell_value)
+    if not norm:
+        return None
+    for item in ledger:
+        if item["row_id"] not in used and norm == item["quote_norm"]:
+            return item
+    for item in ledger:
+        if item["row_id"] in used or not item["quote_norm"]:
+            continue
+        if norm in item["quote_norm"] or item["quote_norm"] in norm:
+            return item
+    if 0 <= position < len(ledger) and ledger[position]["row_id"] not in used:
+        return ledger[position]
+    return None
+
+
+def _check_deviation_red_text(
+    workbook: Any,
+    mains: list[dict[str, Any]],
+    ledger_rows: Sequence[Any],
+    *,
+    requested_domain: str,
+    anomalies: list[dict[str, Any]],
+    actions: list[dict[str, Any]],
+) -> None:
+    from core.services.workbench.deviation.exporter import _sanitize_export_text
+    from core.services.workbench.deviation.sheet_structure import cell_text
+
+    for main in mains:
+        sheet_name = str(main.get("sheet") or "")
+        ws = workbook[sheet_name]
+        cols = dict(main.get("columns") or {})
+        bid_col = int(cols.get("bid_spec") or 0)
+        tender_col = int(cols.get("tender_spec") or 3)
+        seq_col = int(cols.get("seq") or 1)
+        header_row = int(main.get("header_row") or 1)
+        if bid_col < 1:
+            continue
+        sheet_domain = str(main.get("domain") or "")
+        domain_filter = (
+            sheet_domain
+            if sheet_domain in {"technical", "commercial"}
+            else (requested_domain if requested_domain in {"technical", "commercial"} else "")
+        )
+        ledger: list[dict[str, Any]] = []
+        for row in ledger_rows:
+            row_domain = str(row["row_domain"] or row["requirement_domain"] or "")
+            if domain_filter and row_domain != domain_filter:
+                continue
+            body = json_load(row["body_json"], {}) or {}
+            raw_spans = body.get("rich_spans")
+            if not isinstance(raw_spans, list) or not raw_spans:
+                raw_spans = json_load(row["current_rich_spans_json"], []) or []
+            quote = str(body.get("requirement_text") or row["source_quote"] or row["title"] or "")
+            ledger.append(
+                {
+                    "row_id": str(row["row_id"]),
+                    "quote_norm": _norm_color_text(_sanitize_export_text(quote)),
+                    "readiness": str(row["readiness"] or ""),
+                    "response_text": str(row["response_text"] or ""),
+                    "body": body,
+                    "raw_spans": raw_spans,
+                }
+            )
+        if not ledger:
+            continue
+        used: set[str] = set()
+        sheet_lost: list[str] = []
+        for offset, row_idx in enumerate(range(header_row + 1, int(ws.max_row) + 1)):
+            answer_cell = ws.cell(row=row_idx, column=bid_col)
+            if not cell_text(answer_cell.value):
+                continue
+            tender_text = cell_text(ws.cell(row=row_idx, column=tender_col).value)
+            matched = _match_ledger_row(tender_text, ledger, used, offset)
+            if matched is None:
+                continue
+            used.add(matched["row_id"])
+            expected, mixed = _expected_red_segments(
+                matched["body"], matched["readiness"], matched["response_text"], matched["raw_spans"]
+            )
+            if not expected:
+                continue
+            actual = _cell_red_segments(answer_cell.value, answer_cell.font)
+            actual_norm = _norm_color_text("".join(actual))
+            missing = [seg for seg in expected if _norm_color_text(seg) not in actual_norm]
+            if not missing:
+                continue
+            seq_text = cell_text(ws.cell(row=row_idx, column=seq_col).value) or str(offset + 1)
+            kind = "红黑混排" if mixed else "待核红字"
+            user_message = (
+                f"工作表「{ws.title}」第 {row_idx} 行（序号 {seq_text}）本应保留红黑混排，"
+                "但红字色段丢失、整格变成了全黑；请从系统重新导出偏离表后再核验，不要手工把红字改成黑字。"
+                if mixed
+                else f"工作表「{ws.title}」第 {row_idx} 行（序号 {seq_text}）本应标红待核，"
+                "但红字颜色丢失、变成了全黑；请从系统重新导出偏离表后再核验，不要手工把红字改成黑字。"
+            )
+            anomalies.append(
+                anomaly(
+                    "DEVIATION_FILE_RED_TEXT_LOST",
+                    severity="blocking",
+                    auto_fixable=True,
+                    target_id=f"{ws.title}!{answer_cell.coordinate}",
+                    evidence=(
+                        f"工作表「{ws.title}」第 {row_idx} 行（序号 {seq_text}）台账为{kind}，"
+                        f"但投标应答单元格未检出应有红字片段（缺失 {len(missing)}/{len(expected)} 段："
+                        f"{'；'.join(seg[:30] for seg in missing)[:160]}）"
+                    ),
+                    user_message=user_message,
+                    sheet=ws.title,
+                    row=row_idx,
+                )
+            )
+            sheet_lost.append(f"{row_idx}({seq_text})")
+        if sheet_lost:
+            export_domain = requested_domain if requested_domain in {"technical", "commercial"} else "both"
+            actions.append(
+                {
+                    "actor": "human",
+                    "command": f"tw deviation export-xlsx --domain {export_domain} --out <偏离表.xlsx>",
+                    "reason": f"工作表「{ws.title}」第 {'、'.join(sheet_lost[:8])} 行红字丢失，请重新导出完整工作簿后再核验",
+                }
+            )
+
+
 def validate_deviation_workbook_bytes(
     data: bytes,
     *,
@@ -720,7 +907,7 @@ def validate_deviation_workbook_bytes(
         "main_valid_row_count": None,
     }
     try:
-        workbook = load_workbook(io.BytesIO(data), data_only=False, read_only=False)
+        workbook = load_workbook(io.BytesIO(data), data_only=False, read_only=False, rich_text=True)
     except Exception as exc:
         anomaly_item = anomaly("OFFICE_SCHEMA_ERROR", evidence=f"导出工作簿回读失败：{type(exc).__name__}")
         action_item = {
@@ -1066,7 +1253,7 @@ class WorkbenchVerifyService:
 
             rows = conn.execute(
                 "SELECT c.row_id,c.display_order,c.human_locked,c.readiness,c.verdict AS current_verdict,"
-                "c.domain AS row_domain,"
+                "c.domain AS row_domain,c.rich_spans_json AS current_rich_spans_json,"
                 "d.req_id,d.response_text,d.verdict,d.body_json,d.requirement_revision,"
                 "r.revision AS current_req_revision,"
                 "r.requirement_level,r.original_marker,r.source_quote,r.requirement_domain,r.material_kind,r.title "
@@ -1285,6 +1472,7 @@ class WorkbenchVerifyService:
                     markers=list(markers),
                     anomalies=anomalies,
                     actions=actions,
+                    ledger_rows=list(rows),
                 )
         details: dict[str, Any] = {
             "row_count": len(filtered),
@@ -1332,6 +1520,7 @@ class WorkbenchVerifyService:
         markers: list[Any],
         anomalies: list[dict[str, Any]],
         actions: list[dict[str, Any]],
+        ledger_rows: Sequence[Any] | None = None,
     ) -> dict[str, Any]:
         """Recognize the deviation main sheet (read-only) and bind all file checks to it."""
         from openpyxl import load_workbook
@@ -1353,11 +1542,13 @@ class WorkbenchVerifyService:
             main_valid_row_count=None,
         )
         try:
-            workbook = load_workbook(target, data_only=False, read_only=False)
+            workbook = load_workbook(target, data_only=False, read_only=False, rich_text=True)
         except Exception as exc:
             anomalies.append(
                 anomaly(
-                    "OFFICE_SCHEMA_ERROR", target_id=str(target), evidence=f"Excel 回读失败：{type(exc).__name__}",
+                    "OFFICE_SCHEMA_ERROR",
+                    target_id=str(target),
+                    evidence=f"Excel 回读失败：{type(exc).__name__}",
                     user_message="偏离表文件读取失败或已损坏，本次无法核验表格内容；请重新导出标准的 Excel（.xlsx）文件后再上传核验。",
                 )
             )
@@ -1380,7 +1571,10 @@ class WorkbenchVerifyService:
                     confirmed_kind = ""
                     try:
                         from core.services.workbench.deviation.confirmation import get_deviation_confirmation
-                        confirmed_kind = str(get_deviation_confirmation(self.repo, scope, actor).get("table_kind") or "")
+
+                        confirmed_kind = str(
+                            get_deviation_confirmation(self.repo, scope, actor).get("table_kind") or ""
+                        )
                     except Exception:
                         confirmed_kind = ""
                     single_table_confirmed = confirmed_kind in {"unified", "technical", "commercial"}
@@ -1414,7 +1608,9 @@ class WorkbenchVerifyService:
                                     "reason": "重新导出同时包含技术与商务偏离主表的完整工作簿后核验",
                                 }
                             )
-                self._run_bound_deviation_file_checks(workbook, bound, markers, anomalies, actions, domain=domain)
+                self._run_bound_deviation_file_checks(
+                    workbook, bound, markers, anomalies, actions, domain=domain, ledger_rows=ledger_rows
+                )
             for item in anomalies[anomaly_start:]:
                 if isinstance(item, dict):
                     item.setdefault(
@@ -1434,6 +1630,7 @@ class WorkbenchVerifyService:
         actions: list[dict[str, Any]],
         *,
         domain: str = "all",
+        ledger_rows: Sequence[Any] | None = None,
     ) -> None:
         from core.services.workbench.deviation import sheet_structure
 
@@ -1548,6 +1745,15 @@ class WorkbenchVerifyService:
                             ),
                         }
                     )
+            if ledger_rows:
+                _check_deviation_red_text(
+                    workbook,
+                    mains,
+                    ledger_rows,
+                    requested_domain=domain,
+                    anomalies=anomalies,
+                    actions=actions,
+                )
             bound.update(
                 main_sheets=mains,
                 main_data_row_count=total_data_rows,
@@ -1710,7 +1916,7 @@ class WorkbenchVerifyService:
                 try:
                     from openpyxl import load_workbook
 
-                    workbook = load_workbook(target, data_only=False)
+                    workbook = load_workbook(target, data_only=False, rich_text=True)
                     ws = workbook.worksheets[0]
                     headers = [str(cell.value or "").strip() for cell in ws[1]]
                     if len(headers) != 6:

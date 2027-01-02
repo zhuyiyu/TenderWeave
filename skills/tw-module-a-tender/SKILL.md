@@ -39,10 +39,12 @@ tw --root ./ws --json --engine agent work finish -p PRJ-X -l LOT-01 --run <run> 
 tw --root ./ws --json --engine agent work finish -p PRJ-X -l LOT-01 --run <run>
 ```
 漏片、错引 `unit_id`、伪造 `quote`、跳过 `must_extract` 均拒收不发布；`finish`/`status` 回读 `chapters` 与 `next_actions`。
+首轮速查：`work prepare` 回执里的 `packet` 是任务包本体（也可直接读 `packet_path`），提交 `work apply` 的 JSON 顶层按 `packet.result_template` 平铺 `schema`/`kind`/`run`/`part`/`epoch`/`input_digest` + `requirements[]`（每项 `local_id`/`unit_ids`/`quote`/`domain`/`importance_level`/`owner`/`material_kind`/`product_group`）、`skipped[]`、`unread[]`、`timeline[]`，不要再套一层 `packet` 键；`material_kind` 仅取 `brochure`/`test_report`/`qualification_cert`/`authorization_letter`/`service_commitment`/`bom_config`/`case_study`/`staff_cert`/`solution_doc`/`commercial_quote`/`other`/`none`（或留空，禁止填中文词）；全局 `--root`/`--json`/`--dry-run`/`--engine agent` 必须放在子命令之前（如 `tw --root ./ws --json --dry-run --engine agent work finish -p PRJ-X -l LOT-01 --run <run>`）。
 
 ## 3. 扫描不可读页 `unread` 与补可读副本恢复
 
 - 无文字层扫描页作为 `unread_expected=true` 目标单列，其 `unit_id` 放 `unread`（不得假装已读，文字块也不得冒充扫描标 `unread`）。
+- **彩页/规格书读取兜底**：读取 PDF 彩页或规格书若遇 OCR 提示或常规读取失败，必须先尝试本地文字层提取（`pdftotext` / PyMuPDF 逐页取文本），仍为空再转图片逐页看图；严禁把本身有文字层的彩页直接当成“无文字层扫描件”。每项参数须明确区分 **已载明**（原文逐字可见并给页码/引文）/ **部分支持**（只覆盖部分指标）/ **待补**（有线索但缺原文或证据）/ **未读成功**（工具确实无法读取），不得把未读成功写成已证或缺证。
 - `finish` 发布已读条款并单列 `unread_gaps` 与 `coverage_state="partial_unread"`；`tender view` 的 `coverage_summary.unread_pages` 与 `tender warnings --state open` 同步列出缺口页。
 - **恢复**：补可读副本后生成补读包（`targets` 为补读文本片，`prior_unread` 为原缺口；`unread` 仅填补读后仍未读到的原缺口 id）：
 ```bash
